@@ -1,0 +1,1267 @@
+diff --git a/libretro/armgba/CMakeLists.txt b/libretro/armgba/CMakeLists.txt
+index d470886dc..ed6bd99db 100644
+--- a/libretro/armgba/CMakeLists.txt
++++ b/libretro/armgba/CMakeLists.txt
+@@ -73,6 +73,29 @@ endif()
+ # whole-program optimisation can't route round it.
+ set_source_files_properties(${ARMGBA}/src/video/video.c TARGET_DIRECTORY armgba PROPERTIES
+   COMPILE_DEFINITIONS "renderScanline=pdRenderScanline;renderThreadScanline=pdRenderThreadScanline")
++# A slow CPU's build: H-blank interrupts with nothing to do are taken by pd_agba_hblank.c. armGBA has no hook there, so
++# video.c is compiled from a copy with the one the 3DS port's patch adds (third_party/patches/armgba-pokedaisy.patch).
++option(PD_AGBA_HBLANK_SKIP "Take the Pokemon games' empty H-blank interrupts without running them" OFF)
++if(PD_AGBA_HBLANK_SKIP)
++  file(READ ${ARMGBA}/src/video/video.c PD_VIDEO)
++  string(FIND "${PD_VIDEO}" "gba->irq.ie & (1 << IRQ_HBLANK))) {\n\t\tscheduleIrq(gba, 1, late);" PD_AT)
++  string(FIND "${PD_VIDEO}" "static void startHblank(struct GBA*, void*, uint32_t);" PD_DECL)
++  if(PD_AT LESS 0 OR PD_DECL LESS 0)
++    message(FATAL_ERROR "armGBA's video.c has changed: PD_AGBA_HBLANK_SKIP's hook no longer fits")
++  endif()
++  string(REPLACE "gba->irq.ie & (1 << IRQ_HBLANK))) {\n\t\tscheduleIrq(gba, 1, late);"
++    "gba->irq.ie & (1 << IRQ_HBLANK))) {\n\t\tif (!(gbaHblankIrqHook && gbaHblankIrqHook(gba))) scheduleIrq(gba, 1, late);" PD_VIDEO "${PD_VIDEO}")
++  string(REPLACE "static void startHblank(struct GBA*, void*, uint32_t);"
++    "static void startHblank(struct GBA*, void*, uint32_t);\nbool (*gbaHblankIrqHook)(struct GBA* gba);" PD_VIDEO "${PD_VIDEO}")
++  file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/pd_video.c CONTENT "${PD_VIDEO}")
++  get_target_property(AG_SOURCES armgba SOURCES)
++  list(FILTER AG_SOURCES EXCLUDE REGEX "(^|/)video/video\\.c$")
++  set_target_properties(armgba PROPERTIES SOURCES "${AG_SOURCES}")
++  target_sources(armgba PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/pd_video.c)
++  target_include_directories(armgba PRIVATE ${ARMGBA}/src ${ARMGBA}/src/video)
++  set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/pd_video.c TARGET_DIRECTORY armgba PROPERTIES GENERATED TRUE
++    COMPILE_DEFINITIONS "renderScanline=pdRenderScanline;renderThreadScanline=pdRenderThreadScanline")
++endif()
+ 
+ get_target_property(AG_GLUE armgba_libretro SOURCES)
+ list(FILTER AG_GLUE EXCLUDE REGEX "(^|/)libretro\\.c$")        # pd_libretro.c includes it, renamed
+@@ -98,6 +121,10 @@ set_source_files_properties(${APP}/pk_wide.c ${APP}/pk_flight.c ${PD}/../linux/f
+ # pokedaisy_gba_libretro.so: Game Boy Advance on armGBA. Game Boy and Game Boy Color stay on mGBA (pokedaisy_gbc_libretro.so).
+ set_target_properties(pokedaisy_gba_libretro PROPERTIES PREFIX ""
+   COMPILE_DEFINITIONS "PD_ARMGBA=1;_GNU_SOURCE")
++if(PD_AGBA_HBLANK_SKIP)
++  target_sources(pokedaisy_gba_libretro PRIVATE ${PD}/pd_agba_hblank.c)
++  target_compile_definitions(pokedaisy_gba_libretro PRIVATE PD_AGBA_HBLANK_SKIP)
++endif()
+ target_include_directories(pokedaisy_gba_libretro PRIVATE
+   ${CMAKE_CURRENT_SOURCE_DIR}/shim ${ARMGBA}/libretro ${ARMGBA}/src ${ARMGBA}/libretro/deps/libretro-common/include
+   ${PD} ${PD}/../3ds/core ${PD}/../linux ${PD}/../third_party/zlib/contrib/puff ${APP})
+diff --git a/libretro/pd_agba_hblank.c b/libretro/pd_agba_hblank.c
+new file mode 100644
+index 000000000..94ca6061e
+--- /dev/null
++++ b/libretro/pd_agba_hblank.c
+@@ -0,0 +1,64 @@
++/* H-blank interrupts with nothing to do, taken without running the game's handler: 3ds/emu/pd_armgba.c's (hblank_hook),
++ * for a libretro build on a slow CPU (PD_AGBA_HBLANK_SKIP in armgba/CMakeLists.txt). GPL-3.0, see ../NOTICE.
++ *
++ * A battle in FireRed, Emerald and their hacks keeps the H-blank interrupt on with no callback set: 228 interrupts a frame
++ * that only set two flags, each one leaving compiled code. Where the game has the stock handler, the flags are set here,
++ * the handler's time is charged and the interrupt isn't raised; with a callback set, it runs as ever. */
++#include "core.h" /* armGBA's libretro glue: extern struct GBA *gba */
++#include "gba.h"
++#include "pd_agba_view.h"
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++/* pret's HBlankIntr: the same code in every one of them but for the call's offset (masked) and gMain's address (after it). */
++static const uint8_t HBLANK_INTR[40] = {
++    0x10, 0xB5, 0x09, 0x4C, 0x20, 0x69, 0x00, 0x28, 0x01, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x07, 0x4A, 0x10, 0x88, 0x02, 0x21,
++    0x08, 0x43, 0x10, 0x80, 0xA0, 0x8B, 0xA2, 0x8B, 0x01, 0x43, 0xA1, 0x83, 0x10, 0xBC, 0x01, 0xBC, 0x00, 0x47, 0x00, 0x00,
++};
++enum { HBLANK_INTR_BL = 10, INTR_CHECK = 0x03007FF8, MAIN_HBLANK_CALLBACK = 0x10, MAIN_INTR_CHECK = 0x1C, IRQ_FLAG_HBLANK = 2 };
++enum { HBLANK_COST = 190 }; /* CPU cycles the handler takes, BIOS entry and return with it (measured for the 3DS port) */
++
++extern bool (*gbaHblankIrqHook)(struct GBA *gba); /* in the build's copy of armGBA's video.c */
++static uint32_t gMain;
++
++static uint8_t *ram_at(struct GBA *g, uint32_t addr, uint32_t len) {
++  if (addr >= 0x02000000 && addr - 0x02000000 + len <= sizeof g->ewram)
++    return (uint8_t *)g->ewram + (addr - 0x02000000);
++  if (addr >= 0x03000000 && addr - 0x03000000 + len <= sizeof g->iwram)
++    return (uint8_t *)g->iwram + (addr - 0x03000000);
++  return NULL;
++}
++
++static bool hblank(struct GBA *g) {
++  uint8_t *m = g == gba ? ram_at(g, gMain, 0x20) : NULL, *check = ram_at(g, INTR_CHECK, 2);
++  if (!m || !check)
++    return false;
++  if (m[MAIN_HBLANK_CALLBACK] | m[MAIN_HBLANK_CALLBACK + 1] | m[MAIN_HBLANK_CALLBACK + 2] | m[MAIN_HBLANK_CALLBACK + 3])
++    return false;
++  check[0] |= IRQ_FLAG_HBLANK;
++  m[MAIN_INTR_CHECK] |= IRQ_FLAG_HBLANK;
++  if (!g->cpu.halted) /* a halted CPU would have gone back to its wait: nothing to charge */
++    g->cpu.cycles += HBLANK_COST;
++  return true;
++}
++
++static uint32_t word(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
++
++void pd_agba_hblank_attach(void) {
++  gbaHblankIrqHook = NULL;
++  const uint8_t *rom = (const uint8_t *)gba->rom;
++  const size_t size = gba->romSize < 0x400000 ? gba->romSize : 0x400000; /* it sits near the start */
++  for (size_t at = 0; rom && at + 48 <= size; at += 4) {
++    if (memcmp(rom + at, HBLANK_INTR, HBLANK_INTR_BL) ||
++        memcmp(rom + at + HBLANK_INTR_BL + 4, HBLANK_INTR + HBLANK_INTR_BL + 4, sizeof HBLANK_INTR - HBLANK_INTR_BL - 4))
++      continue;
++    gMain = word(rom + at + 40);
++    if (word(rom + at + 44) == INTR_CHECK && ram_at(gba, gMain, 0x20)) {
++      gbaHblankIrqHook = hblank;
++      return;
++    }
++  }
++}
++void pd_agba_hblank_detach(void) { gbaHblankIrqHook = NULL; }
+diff --git a/libretro/pd_agba_view.c b/libretro/pd_agba_view.c
+index 225f6c1f8..0c2c330df 100644
+--- a/libretro/pd_agba_view.c
++++ b/libretro/pd_agba_view.c
+@@ -164,9 +164,15 @@ void pd_agba_attach(void) {
+   renderer = (struct PdRenderer){realDraw, noVram, noOam, noPalette};
+   view.video.renderer = &renderer;
+   pdcore = (struct PdCore){platform, getKeys, &view, read8, read16, read32, write8, write16, write32};
++#ifdef PD_AGBA_HBLANK_SKIP
++  pd_agba_hblank_attach();
++#endif
+ }
+ 
+ void pd_agba_detach(void) {
++#ifdef PD_AGBA_HBLANK_SKIP
++  pd_agba_hblank_detach();
++#endif
+   palettesBack();
+ #ifdef PD_WIDECHECK
+   fprintf(stderr, "pokedaisy: lines through the hook %u, straight %u\n", hooked, unhooked);
+diff --git a/libretro/pd_agba_view.h b/libretro/pd_agba_view.h
+index 494ae2067..d6bc53247 100644
+--- a/libretro/pd_agba_view.h
++++ b/libretro/pd_agba_view.h
+@@ -54,6 +54,9 @@ struct PdCore {
+ 
+ /* pd_agba_view.c */
+ void pd_agba_attach(void);   /* after a game is loaded: point the view at the machine */
++/* pd_agba_hblank.c, in a build with PD_AGBA_HBLANK_SKIP */
++void pd_agba_hblank_attach(void);
++void pd_agba_hblank_detach(void);
+ void pd_agba_detach(void);
+ struct PdCore *pd_agba_core(void);
+ 
+diff --git a/libretro/pd_libretro.c b/libretro/pd_libretro.c
+index 57dd04e50..1117ff177 100644
+--- a/libretro/pd_libretro.c
++++ b/libretro/pd_libretro.c
+@@ -128,10 +128,28 @@ static retro_input_state_t realInput;
+ static bool optionsDirty;
+ 
+ static const char *pd_option(const char *key) {
++#ifdef PD_MIAUI
++  // minarch takes only version 1 options, which leave ours out, and logs a warning each time it is asked for one (every
++  // frame), so it isn't asked. The panel is always the RG35XX's.
++  return !strcmp(key, "pokedaisy_panel") ? "640x480" : NULL;
++#else
+   struct retro_variable v = {key, NULL};
+   return realEnv && realEnv(RETRO_ENVIRONMENT_GET_VARIABLE, &v) && v.value ? v.value : NULL;
++#endif
+ }
+ 
++#ifdef PD_MIAUI
++/* minarch drops every button the core doesn't declare, and the emulators declare only the GBA's. Quick Menu (L3) is
++ * put on Y by the pak's default.cfg: the RG35XX has no sticks. */
++#define PD_BUTTON(id, name) {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_##id, name}
++static const struct retro_input_descriptor miauiButtons[] = {
++    PD_BUTTON(UP, "Up"), PD_BUTTON(DOWN, "Down"), PD_BUTTON(LEFT, "Left"), PD_BUTTON(RIGHT, "Right"),
++    PD_BUTTON(SELECT, "Select"), PD_BUTTON(START, "Start"), PD_BUTTON(A, "A Button"), PD_BUTTON(B, "B Button"),
++    PD_BUTTON(L, "L Button"), PD_BUTTON(R, "R Button"), PD_BUTTON(X, "Companion"), PD_BUTTON(L3, "Quick Menu"),
++    PD_BUTTON(L2, "L2 Button"), PD_BUTTON(R2, "R2 Button"), {0, 0, 0, 0, NULL}};
++#undef PD_BUTTON
++#endif
++
+ #ifdef PD_ARMGBA
+ /* armGBA's options this core can't follow, left out of the list and answered here: the LCD effects and screen sizes
+  * (a frame bigger than the GBA's, which the companion draws over), the link modes (two games, or a GameCube, in one
+@@ -189,6 +207,10 @@ static const char *hidden_value(const char *key) {
+ 
+ /* mGBA defines its options in one call; ours go in with them (an environment may take only one). */
+ static bool env_wrap(unsigned cmd, void *data) {
++#ifdef PD_MIAUI
++  if (cmd == RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS)
++    return realEnv(cmd, (void *)miauiButtons);
++#endif
+   if ((cmd == RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL || cmd == RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2) && data) {
+     const struct retro_core_options_v2 *us =
+         cmd == RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL ? ((struct retro_core_options_v2_intl *)data)->us : data;
+@@ -307,6 +329,7 @@ static bool appPrefsSupported; // the host answered PD_ENV_GET_APP_PREFS: RESUME
+ // PokeDaisy's own host (it answers PD_ENV_SET_FAST_FORWARD): the quick menu's SAVE STATE / LOAD STATE / FF are its
+ // (its states/ folder, its speed). RetroArch and other frontends keep their own and don't get the tiles.
+ static bool pdHost;
++static bool ffHost; // it answers PD_ENV_SET_FAST_FORWARD, whatever else it does: the FF tile, and a shiny stopping it
+ RETRO_API size_t retro_serialize_size(void);
+ RETRO_API bool retro_serialize(void *data, size_t size);
+ RETRO_API bool retro_unserialize(const void *data, size_t size);
+@@ -474,11 +497,21 @@ static inline uint32_t to_xbgr(uint16_t p) {
+ }
+ static inline uint32_t xbgr_to_rgb(uint32_t p) { return (p & 255) << 16 | (p >> 8 & 255) << 8 | (p >> 16 & 255); }
+ 
++/* EXPAND's picture drawn into out565 already (wide_tick), until something is drawn over it; wideFrame is then an older one
++ * until wide_fill. */
++static bool wideDirect;
++static void wide_fill(void) {
++#ifdef PK_WIDE_CACHE
++  pk_wide_fill();
++#endif
++}
++
+ /* The Quick Menu uses a larger logical canvas on the Brick. Preserve the frozen expanded view at panel scale. */
+ static void draw_wide_quick_background(void) {
+   const int w = CW * (int)wideH <= CH * (int)wideW ? CW : CH * (int)wideW / (int)wideH;
+   const int h = CW * (int)wideH <= CH * (int)wideW ? CW * (int)wideH / (int)wideW : CH;
+   const int x0 = (CW - w) / 2, y0 = (CH - h) / 2;
++  wide_fill();
+   memset(cvs, 0, (size_t)CW * CH * sizeof *cvs);
+   for (int y = 0; y < h; y++) {
+     const uint32_t *src = wideFrame + (unsigned)y * wideH / (unsigned)h * wideW;
+@@ -527,6 +560,8 @@ static void side_bars_fill(int gx, int gy, int gw, int gh, uint16_t *dst565) {
+ 
+ /* The game, whole-scale and centred, over a black canvas (or SIDE BARS' pictures). */
+ static void draw_game(void) {
++  wideDirect = false;
++  wide_fill();
+   memset(cvs, 0, (size_t)CW * CH * sizeof *cvs);
+   if (!outputBuffer || !gameW || !gameH)
+     return;
+@@ -570,6 +605,83 @@ static void draw_game(void) {
+ }
+ 
+ 
++/* Rows shared between processor cores: fn over 0..n a batch at a time, each thread taking the next batch when it's done
++ * with its last, this one among them - so a core slow to wake costs nothing: the rest is done without it. A big EXPAND
++ * picture is copied and converted whole every frame, and a slow quad-core handheld has cores idle for it. */
++#ifdef PD_MIAUI
++#include <pthread.h>
++enum { HELPERS = 2, BATCH = 16 };
++static struct {
++  pthread_t id[HELPERS];
++  pthread_mutex_t lock;
++  pthread_cond_t go, done;
++  void (*fn)(void *, int, int);
++  void *arg;
++  int n, next, up, busy; // next: the first row nobody has; busy: helpers with a batch in hand
++  bool stop;
++} team = {.lock = PTHREAD_MUTEX_INITIALIZER, .go = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER};
++/* The next batch done, if there is one (called and left with the lock held). */
++static bool team_batch(void) {
++  if (team.next >= team.n)
++    return false;
++  const int from = team.next, to = from + BATCH < team.n ? from + BATCH : team.n;
++  team.next = to;
++  pthread_mutex_unlock(&team.lock);
++  team.fn(team.arg, from, to);
++  pthread_mutex_lock(&team.lock);
++  return true;
++}
++static void *team_main(void *arg) {
++  (void)arg;
++  pthread_mutex_lock(&team.lock);
++  while (!team.stop) {
++    team.busy++;
++    while (team_batch())
++      ;
++    if (--team.busy == 0)
++      pthread_cond_signal(&team.done);
++    if (!team.stop)
++      pthread_cond_wait(&team.go, &team.lock);
++  }
++  pthread_mutex_unlock(&team.lock);
++  return NULL;
++}
++static void team_stop(void) {
++  pthread_mutex_lock(&team.lock);
++  team.stop = true;
++  pthread_cond_broadcast(&team.go);
++  pthread_mutex_unlock(&team.lock);
++  for (int i = 0; i < team.up; i++)
++    pthread_join(team.id[i], NULL);
++  team.up = 0;
++  team.stop = false;
++}
++static void split(void (*fn)(void *, int, int), void *arg, int n) {
++  if (n <= 240) { // a small picture: waking the others costs as much as it saves
++    fn(arg, 0, n);
++    return;
++  }
++  static bool failed;
++  while (!failed && team.up < HELPERS) {
++    if (pthread_create(&team.id[team.up], NULL, team_main, NULL))
++      failed = true; // the ones there are, or this thread alone
++    else
++      team.up++;
++  }
++  pthread_mutex_lock(&team.lock);
++  team.fn = fn, team.arg = arg, team.n = n, team.next = 0;
++  pthread_cond_broadcast(&team.go);
++  while (team_batch())
++    ;
++  while (team.busy)
++    pthread_cond_wait(&team.done, &team.lock);
++  pthread_mutex_unlock(&team.lock);
++}
++#else
++static void team_stop(void) {}
++static void split(void (*fn)(void *, int, int), void *arg, int n) { fn(arg, 0, n); }
++#endif
++
+ /* The usual frame (nothing over it but the HUD) goes straight into the frontend's 565 buffer, never through the 32-bit
+  * canvas: that detour costs two passes over every pixel of the window. */
+ static bool direct565;
+@@ -581,6 +693,8 @@ static void row_to565(uint16_t *dst, const uint32_t *src, unsigned n) {
+   unsigned x = 0;
+ #ifdef __ARM_NEON
+   for (; x + 16 <= n; x += 16) {
++    __builtin_prefetch(src + x + 64); // a big EXPAND picture is long out of the cache by now
++    __builtin_prefetch(src + x + 72);
+     uint8x16x4_t p = vld4q_u8((const uint8_t *)(src + x));
+     uint8x16x2_t o;
+     o.val[1] = vorrq_u8(vandq_u8(p.val[0], vdupq_n_u8(0xF8)), vshrq_n_u8(p.val[1], 5));
+@@ -591,7 +705,45 @@ static void row_to565(uint16_t *dst, const uint32_t *src, unsigned n) {
+   for (; x < n; x++)
+     dst[x] = xbgr_to565(src[x]);
+ }
++/* The other way: to_xbgr on n pixels, 8 at a time on NEON. */
++static void row_to_xbgr(uint32_t *dst, const uint16_t *src, unsigned n) {
++  unsigned x = 0;
++#ifdef __ARM_NEON
++  for (; x + 8 <= n; x += 8) {
++    uint16x8_t p = vld1q_u16(src + x);
++    uint8x8_t r = vshrn_n_u16(p, 8), g = vshrn_n_u16(p, 3), b = vmovn_u16(vshlq_n_u16(p, 3));
++    uint8x8x4_t o;
++    g = vand_u8(g, vdup_n_u8(0xFC));
++    g = vorr_u8(g, vand_u8(vshr_n_u8(g, 5), vdup_n_u8(4))); // green's low bit from its top one, as to_xbgr
++    o.val[0] = vsri_n_u8(r, r, 5);
++    o.val[1] = vorr_u8(g, vshr_n_u8(g, 6));
++    o.val[2] = vsri_n_u8(b, b, 5);
++    o.val[3] = vdup_n_u8(0xFF);
++    vst4_u8((uint8_t *)(dst + x), o);
++  }
++#endif
++  for (; x < n; x++)
++    dst[x] = to_xbgr(src[x]);
++}
++/* The wide view's rows [from, to) into the 565 canvas, one pixel each. */
++struct wide_rows { uint16_t *to; const uint32_t *from; unsigned n; };
++static void wide_rows565(void *arg, int from, int to) {
++  const struct wide_rows *r = arg;
++  for (int y = from; y < to; y++)
++    row_to565(r->to + (size_t)y * CW, r->from + (size_t)y * wideW, r->n);
++}
+ static void draw_game_fast(void) {
++  const bool whole = wideReady && outputBuffer && gameW && gameH && canvasScale == 1 && (int)wideW == CW && (int)wideH == CH;
++  const bool drawn = whole && wideDirect;
++  wideDirect = false;
++  if (drawn)
++    return;
++  wide_fill();
++  if (whole) {
++    struct wide_rows r = {out565, wideFrame, wideW}; // the usual EXPAND: the view is the whole canvas
++    split(wide_rows565, &r, CH);
++    return;
++  }
+   memset(out565, 0, (size_t)CW * CH * sizeof *out565);
+   if (!outputBuffer || !gameW || !gameH)
+     return;
+@@ -642,7 +794,32 @@ static void draw_game_fast(void) {
+ 
+ /* An overlay drawn over QUICK_CLEAR and finished (quick_finish): its alpha laid over the canvas at the
+  * given integer scale, its top-left at (x, y) in canvas pixels. */
+-static void blend_overlay(const uint32_t *px, int w, int h, int scale, int x0, int y0) {
++typedef struct { short from, to; } row_span; // the pixels of a row that hold anything
++static void blend_overlay_spans(const uint32_t *px, int w, int h, int scale, int x0, int y0, const row_span *spans) {
++  if (direct565 && spans && scale > 0 && x0 >= 0 && y0 >= 0 && x0 + w * scale <= CW && y0 + h * scale <= CH) {
++    // The HUD on the usual frame, wholly on the canvas: the same sums, a source pixel at a time and without the divides.
++    for (int y = 0; y < h * scale; y++) {
++      const int sy = y / scale;
++      const uint32_t *row = px + (size_t)sy * w;
++      uint16_t *d = out565 + (size_t)(y0 + y) * CW + x0 + spans[sy].from * scale;
++      for (int x = spans[sy].from; x < spans[sy].to; x++, d += scale) {
++        const uint32_t p = row[x], a = p >> 24, pr = (p >> 16 & 255) * a, pg = (p >> 8 & 255) * a, pb = (p & 255) * a;
++        if (!a)
++          continue;
++        const uint16_t solid = to565(p & 0xffffff);
++        for (int k = 0; k < scale; k++) {
++          if (a == 255) {
++            d[k] = solid;
++            continue;
++          }
++          const uint32_t c = from565(d[k]);
++          d[k] = to565(((c >> 16 & 255) * (255 - a) + pr) / 255 << 16 | ((c >> 8 & 255) * (255 - a) + pg) / 255 << 8 |
++                       ((c & 255) * (255 - a) + pb) / 255);
++        }
++      }
++    }
++    return;
++  }
+   // A zero scale fills the output canvas, sampling the overlay with nearest-neighbor.
+   const int width = scale ? w * scale : CW;
+   const int height = scale ? h * scale : CH;
+@@ -651,11 +828,12 @@ static void blend_overlay(const uint32_t *px, int w, int h, int scale, int x0, i
+     if (cy < 0 || cy >= CH)
+       continue;
+     const uint32_t *row = px + (scale ? y / scale : y * h / height) * w;
+-    for (int x = 0; x < width; x++) {
++    const row_span *span = spans && scale ? &spans[y / scale] : NULL;
++    for (int x = span ? span->from * scale : 0, end = span ? span->to * scale : width; x < end; x++) {
+       int cx = x0 + x;
+       if (cx < 0 || cx >= CW)
+         continue;
+-      uint32_t p = row[scale ? x / scale : x * w / width], a = p >> 24;
++      uint32_t p = row[scale == 1 ? x : scale ? x / scale : x * w / width], a = p >> 24;
+       if (!a)
+         continue;
+       if (direct565) {
+@@ -683,6 +861,10 @@ static void blend_overlay(const uint32_t *px, int w, int h, int scale, int x0, i
+   }
+ }
+ 
++static void blend_overlay(const uint32_t *px, int w, int h, int scale, int x0, int y0) {
++  blend_overlay_spans(px, w, h, scale, x0, y0, NULL);
++}
++
+ /* One axis of an area-weighted resample: for each of n destination pixels, the source pixels it covers (at most 3, as
+  * the menu is spread by at most 2x) and their share of it out of 256. */
+ struct area_tap { int i[3], w[3], n; };
+@@ -751,6 +933,23 @@ static bool canDupe, haveGameFrame, repeatedFrame;
+ static int frameFine = 1; // the companion filling the picture at the panel's pixels (fill_fine): its frame that much larger
+ static bool companion; // over the game, or alone: its notices go at the top, clear of the buttons below
+ static bool companionClosing; // closed and its button still held: the game stays paused, so the press never reaches it
++/* What the open quick menu's picture is drawn from, over a paused game: while it's the same, the last one stands. */
++static uint32_t quick_mix(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
++static uint32_t quick_mix_text(uint32_t h, const char *s) {
++  for (; s && *s; s++)
++    h = quick_mix(h, (unsigned char)*s);
++  return quick_mix(h, s ? 1 : 2);
++}
++static uint32_t quick_key_of(const struct quick_item *q, int n, int sel) {
++  uint32_t h = 2166136261u;
++  for (int i = 0; i < n; i++) {
++    h = quick_mix(h, (uint32_t)q[i].action << 2 | (uint32_t)q[i].off << 1 | q[i].lit);
++    h = quick_mix(quick_mix(h, (uint32_t)q[i].species), (uint32_t)q[i].item);
++    h = quick_mix_text(quick_mix_text(h, q[i].why), q[i].label);
++  }
++  return quick_mix(quick_mix(h, (uint32_t)sel), (uint32_t)n);
++}
++
+ static void present(void) {
+   if (messageFrames > 0 && noticeCorner && !companion) {
+     // UNCAUGHT ALERT's, in a battle: a small box at the top right, clear of the battle's own text (as the 3DS's notices).
+@@ -2413,7 +2612,7 @@ static void hunt_tick(void) {
+       notice(msg);
+       messageFrames = f.repeat ? 180 : 300;
+       if (!f.repeat) { // fast-forward and turbo stop for a shiny
+-        if (pdHost)
++        if (ffHost)
+           quick_ff_set(false);
+         quickFf = false;
+       }
+@@ -2484,7 +2683,7 @@ static void shiny_hunt_tick(void) {
+   if (pd_hunt_active()) return; // a hunt going says it itself (hunt_tick)
+   notice(msg);
+   messageFrames = 300;
+-  if (pdHost)
++  if (ffHost)
+     quick_ff_set(false);
+   quickFf = false;
+ }
+@@ -2904,6 +3103,7 @@ static void draw_hints(void) {
+ /* The HUD over the game's own picture, a canvas pixel a game pixel: SIZE picks the mini HUD (SMALL, NORMAL) or the full
+  * one (LARGE). */
+ static void draw_hud(void) {
++  static row_span hudSpans[CANVAS_MAX_H];
+   hudNativeOn = false;
+   int gs = game_scale(gameW, gameH);
+   int ax = (CW - (int)gameW * gs) / 2, ay = (CH - (int)gameH * gs) / 2, aw = (int)gameW * gs, ah = (int)gameH * gs;
+@@ -2928,6 +3128,9 @@ static void draw_hud(void) {
+     canvas_for((int)gameW, (int)gameH, kind == CANVAS_MENU ? CANVAS_EXPAND : kind, 0, &bw, &bh);
+     if (bw > 0 && bh > 0)
+       w = bw, hh = bh;
++    // ... and with no host to draw it, over the whole picture: it stood at the 1x picture's size in the middle of it.
++    if (!hudHost && aw / w > scale && aw % w == 0 && ah % hh == 0 && aw / w == ah / hh)
++      scale = aw / w;
+   }
+   if (!hudPixels)
+     hudPixels = malloc((size_t)CANVAS_MAX_W * CANVAS_MAX_H * sizeof *hudPixels);
+@@ -2939,6 +3142,15 @@ static void draw_hud(void) {
+     pd_canvas_init(&hc, w, hh, hudPixels);
+     hudShown = hud_draw(&hc, &game, &snap, &hudState, &settings, &hudHits);
+     quick_finish(&hc);
++    for (int y = 0; y < hh; y++) {
++      const uint32_t *row = hudPixels + (size_t)y * w;
++      int a = 0, b = w;
++      while (a < b && !(row[a] >> 24))
++        a++;
++      while (b > a && !(row[b - 1] >> 24))
++        b--;
++      hudSpans[y] = (row_span){(short)a, (short)b};
++    }
+     hudDrawnKey = key;
+     hudW = w;
+     hudH = hh;
+@@ -2971,7 +3183,7 @@ static void draw_hud(void) {
+   hudTH = hh * scale;
+   hudScale = scale;
+   if (hudShown)
+-    blend_overlay(hudPixels, w, hh, scale, hudOx, hudOy);
++    blend_overlay_spans(hudPixels, w, hh, scale, hudOx, hudOy, hudSpans);
+ }
+ 
+ 
+@@ -3149,7 +3361,7 @@ static void speed_chip_sync(void) {
+ 
+ /* After every game frame: pk_wide's RAM history, and (wideReady) this frame's window. */
+ static void wide_tick(void) {
+-  wideReady = false;
++  wideReady = wideDirect = false;
+   flightFrame = false;
+   if (!wideSupported && (!freeFlight || pk_flight_state() == PK_FLIGHT_IDLE))
+     return;
+@@ -3157,8 +3369,7 @@ static void wide_tick(void) {
+   unsigned fh = wideSupported ? (unsigned)pk_wide_frame_h() : 160;
+   PF_T(cv0);
+   for (unsigned y = 0; y < fh; y++)
+-    for (unsigned x = 0; x < fw; x++)
+-      wideSource[y * fw + x] = to_xbgr(outputBuffer[y * 256 + x]);
++    row_to_xbgr(wideSource + y * fw, outputBuffer + y * 256, fw);
+   if (freeFlight && pk_flight_state() != PK_FLIGHT_IDLE && fw == 240 && fh == 160) {
+     // Its shadow, clouds and bird; with EXPAND drawing its picture next, the clouds go over that (pk_flight_draw_wide).
+     pk_flight_draw(wideSource, 240, 160, 240, !(wideSupported && ASPECT() != PD_ASPECT_ORIGINAL));
+@@ -3173,13 +3384,24 @@ static void wide_tick(void) {
+   if (ASPECT() == PD_ASPECT_ORIGINAL) {
+     // Nothing past the picture, but the scene still read (FLY's "on the field"): a one-pixel window.
+     static uint32_t px;
++#ifdef PK_WIDE_CACHE
++    pk_wide_direct(NULL, NULL);
++#endif
+     pk_wide_view(core, wideSource, &px, (struct PkWideView){0, 0, 1, 1}, NULL);
+     return;
+   }
+   struct PkWideView v = wide_rect(fw, fh);
+   look_step(&v, fw, fh);
+   PF_T(vw0);
++#ifdef PK_WIDE_CACHE
++  const bool direct = canvasScale == 1 && v.w == CW && v.h == CH && !companion && !quickOpen && messageFrames <= 0 &&
++                      (!freeFlight || pk_flight_state() == PK_FLIGHT_IDLE);
++  pk_wide_direct(direct ? out565 : NULL, row_to565);
++#endif
+   pk_wide_view(core, wideSource, wideFrame, v, NULL);
++#ifdef PK_WIDE_CACHE
++  wideDirect = direct && pk_wide_directed();
++#endif
+   if (freeFlight)
+     pk_flight_draw_wide(wideFrame, v.w, v.h, v.x, v.y); // FREE FLIGHT's clouds over the whole picture
+   WIDE_CHECK(fw, fh, v);
+@@ -4160,7 +4382,11 @@ RETRO_API void retro_get_system_av_info(struct retro_system_av_info *info) {
+   info->geometry.base_height = (unsigned)CH;
+   info->geometry.max_width = (unsigned)CWMAX;
+   info->geometry.max_height = (unsigned)CHMAX;
++#ifdef PD_MIAUI
++  info->geometry.aspect_ratio = 0; // square pixels, worked out from the size: a float's 4:3 came out as 640x479 in minarch
++#else
+   info->geometry.aspect_ratio = (float)CW / (float)CH;
++#endif
+ }
+ 
+ RETRO_API bool retro_load_game(const struct retro_game_info *g) {
+@@ -4204,7 +4430,10 @@ RETRO_API bool retro_load_game(const struct retro_game_info *g) {
+   }
+   frameLate = false;
+   quickFf = false;
+-  pdHost = realEnv && realEnv(PD_ENV_SET_FAST_FORWARD, &quickFf);
++  ffHost = realEnv && realEnv(PD_ENV_SET_FAST_FORWARD, &quickFf);
++#ifndef PD_MIAUI // MiaUI's player keeps its own save states, and takes them away while achievements are on
++  pdHost = ffHost;
++#endif
+   // At the largest canvas the core ever lays out, not this panel's: the panel (and with it CWMAX) can change mid-game.
+   // WINGS' larger canvas grows them (canvas_reserve).
+   canvasCap = (size_t)CANVAS_MAX_W * CANVAS_MAX_H;
+@@ -4308,6 +4537,10 @@ RETRO_API bool retro_load_game(const struct retro_game_info *g) {
+   gameW = gameH = 0;
+   quickSel = 0;
+   const bool plain = game.blocked != NULL; // removed at its maker's request: the game alone, none of what follows (pd_blocked.h)
++#ifdef PK_WIDE_CACHE
++  pk_wide_split(split);
++  pk_wide_cache(2); // EXPAND's margins kept between frames (a build for a slow CPU asks for it), the same pixels
++#endif
+   wideSupported = pk_wide_configure(plain ? 0 : crc) != 0;   // Polished Crystal 3.2.3 too (pk_wide_gb.c, by its CRC)
+   wideReady = false;
+   quickOpen = flyList = repelList = false; // before the canvas: an open menu doubles it (canvas_update)
+@@ -5988,6 +6221,7 @@ RETRO_API void retro_unload_game(void) {
+   dualPixels = NULL;
+   dualW = dualH = 0;
+   dualOn = dualWasDown = dualBattleWas = false;
++  team_stop();
+   free(out565);
+   free(hudPixels);
+   free(ovPixels);
+@@ -6733,8 +6967,9 @@ RETRO_API void retro_run(void) {
+     }
+     quick[quickN++] = (struct quick_item){QUICK_SAVE_STATE, false, false, NULL, 0, 0, NULL};
+     quick[quickN++] = (struct quick_item){QUICK_LOAD_STATE, false, false, stateThere ? NULL : "No state saved yet", 0, 0, NULL};
+-    quick[quickN++] = (struct quick_item){QUICK_FF, false, quickFf, NULL, 0, 0, NULL};
+   }
++  if (ffHost)
++    quick[quickN++] = (struct quick_item){QUICK_FF, false, quickFf, NULL, 0, 0, NULL};
+   if (host.hasHud && settings.hud)
+     quick[quickN++] = (struct quick_item){QUICK_HUD, false, false, hudShown && hudHits.n ? NULL : "No HUD on screen", 0, 0, NULL};
+   quick[quickN++] = (struct quick_item){QUICK_COMPANION, false, false, NULL, 0, 0, NULL};
+@@ -7256,6 +7491,9 @@ RETRO_API void retro_run(void) {
+     steady_tick(ff, runs);
+   }
+   ffShown = ff;
++#ifdef PD_MIAUI
++  quickFf = ff; // its own shortcut and menu change it too
++#endif
+   if (battleInputOn && companion && pd_binput_busy(&gameInput))
+     companion = false; // The native battle / Bag / party resumes with the selected action.
+   // The companion as a window or on a second screen keeps the game running (its keys stay the companion's while focused).
+@@ -7264,6 +7502,11 @@ RETRO_API void retro_run(void) {
+   if (companionClosing && (companionBtn < 0 || !(held & 1u << companionBtn)))
+     companionClosing = false;
+   bool paused = (companion && !companionRuns) || hudFocus || (quickOpen && !flyAsk) || companionClosing;
++  static uint32_t quickDrawnKey; // the quick menu's picture in out565, if quickDrawn
++  static int quickDrawnW, quickDrawnH;
++  static bool quickDrawn;
++  if (!quickOpen || !paused || companion || flyList || repelList || wingsOn || messageFrames > 0)
++    quickDrawn = false;
+   const bool expanded = wideSupported && ASPECT() != PD_ASPECT_ORIGINAL;
+   const bool repeat = late && canDupe && haveGameFrame && !paused && !quickOpen &&
+                       (!ff || (expanded && !repeatedFrame));
+@@ -7657,6 +7900,9 @@ RETRO_API void retro_run(void) {
+   }
+   PF_T(td0);
+   hudNativeOn = false; // the companion or the quick menu has the picture, not the HUD
++  const bool quickPlain = quickOpen && ovPixels && paused && !companion && !flyList && !repelList && !wingsOn && messageFrames <= 0;
++  const uint32_t quickKey = quickPlain ? quick_mix(quick_mix(quick_key_of(quick, quickN, quickSel), (uint32_t)settings.hudLook), settings.quickGrid) : 0;
++  const bool quickSame = quickPlain && quickDrawn && quickKey == quickDrawnKey && CW == quickDrawnW && CH == quickDrawnH;
+   if (companion && !dualOn) {
+     pd_ui_update(&ui, &snap);
+     // STATES: its slots' times and pictures, read when the tab opens, when the companion reopens on it, and every
+@@ -7736,6 +7982,8 @@ RETRO_API void retro_run(void) {
+       pd_modern_suspend(true);
+       pd_look_apply(&game, &settings);
+     }
++  } else if (quickSame) {
++    // the picture sent last still stands
+   } else if (quickOpen && ovPixels) {
+     if (polishedActions && wideReady && ASPECT() != PD_ASPECT_ORIGINAL)
+       draw_wide_quick_background();
+@@ -7844,7 +8092,13 @@ RETRO_API void retro_run(void) {
+     struct pd_companion_panel panel = {cvs, CW, CH};
+     realEnv(PD_ENV_SET_COMPANION_PANEL, &panel);
+   }
+-  present();
++  if (quickSame)
++    realVideo(out565, (unsigned)CW, (unsigned)CH, (size_t)CW * 2);
++  else
++    present();
++  quickDrawn = quickPlain;
++  quickDrawnKey = quickKey;
++  quickDrawnW = CW, quickDrawnH = CH;
+   haveGameFrame = !(companion && !dualOn) && !quickOpen && !hudFocus;
+   PF_T(td2);
+   pf_add(PF_PRESENT, td2 - td1);
+diff --git a/shared/src/commonMain/cpp/pk_wide.c b/shared/src/commonMain/cpp/pk_wide.c
+index 4db1e598f..6660de05b 100644
+--- a/shared/src/commonMain/cpp/pk_wide.c
++++ b/shared/src/commonMain/cpp/pk_wide.c
+@@ -25,6 +25,9 @@
+ // Worked out and checked pixel for pixel headless first (scripts/widescreen_proto.py), then
+ // this port against the same captures (native-capture/mgba_dump's `wide` / `widecheck`).
+ 
++#ifdef __ARM_NEON
++#include <arm_neon.h>
++#endif
+ #include "pk_wide.h"
+ #include "pk_cheats.h"
+ #include "pk_rom_touch.h"
+@@ -954,7 +957,9 @@ static void hookWritePalette(struct GBAVideoRenderer* r, uint32_t address, uint1
+ static void hookWriteVRAM(struct GBAVideoRenderer* r, uint32_t address) {
+     if (drawingLine < PK_WIDE_H - 1) vramTorn = true;
+ #ifdef PK_WIDE_CACHE
++#ifndef PD_ARMGBA   // armGBA's view says that VRAM changed, never where (address 0): compared instead (tilesCompared)
+     if (address < 0x10000) tileWritten[tileSide][address >> 10] |= 1u << ((address >> 5) & 31);
++#endif
+ #endif
+     followWrote(address);
+     partnerWrote(address);
+@@ -1973,6 +1978,26 @@ static uint8_t laterSign[FL_SIGN_H][FL_SIGN_W];
+ static const uint32_t* cachedOut;   // a host may hand a different buffer each frame
+ static int cacheHits;
+ 
++// The cached view straight into the host's 565 picture (pk_wide_direct): the map kept in 565 too, so a slow memory moves a
++// third of what copying it at 32 bits and converting that takes. `out` is then left as it was, and filled only when
++// something reads it (pk_wide_fill): the rows from the ring again, and the sprites' pixels, noted as they were drawn.
++static uint16_t ring565[RING_PX][RING_PX];
++static uint16_t* directTo;
++static void (*directRow)(uint16_t* to, const uint32_t* from, unsigned n);
++static bool directOn;       // cacheDraw is drawing into directTo
++static bool directLast;     // the last view went there: `out` holds an older one
++#define DIRECT_PUTS 0x10000
++static struct DirectPut { uint32_t at, c; } directPuts[DIRECT_PUTS];
++static int directN;
++
++static inline uint16_t to565(uint32_t c) { return (uint16_t) ((c & 0xF8) << 8 | (c >> 5 & 0x7E0) | (c >> 19 & 0x1F)); }
++
++void pk_wide_direct(uint16_t* to, void (*row)(uint16_t* to, const uint32_t* from, unsigned n)) {
++    directTo = row ? to : NULL;
++    directRow = row;
++}
++int pk_wide_directed(void) { return directLast; }
++
+ int pk_wide_cache_hits(void) { return cacheHits; }
+ 
+ void pk_wide_hole(int on) { holeWanted = on != 0; }
+@@ -2000,6 +2025,16 @@ static inline void markObjTaken(int j, int x) {
+ 
+ #define OBJ_PRIO(J, X) (ringOn ? ringMeta[(ringY + (J)) & (RING_PX - 1)][(ringX + (X)) & (RING_PX - 1)] >> 4 : prioBuf[J][X])
+ #define OBJ_LAYER(J, X) (ringOn ? ringMeta[(ringY + (J)) & (RING_PX - 1)][(ringX + (X)) & (RING_PX - 1)] & 15 : layerBuf[J][X])
++/** A sprite's pixel past the frame. */
++static inline void putObj(uint32_t* dst, int stride, int j, int x, uint32_t c) {
++    if (!directOn) {
++        dst[j * stride + x] = c;
++        return;
++    }
++    directTo[j * stride + x] = to565(c);
++    if (directN < DIRECT_PUTS) directPuts[directN++] = (struct DirectPut) { (uint32_t) (j * stride + x), c };
++}
++
+ #define OBJ_BELOW(J, X) (ringOn ? ringPx[(ringY + (J)) & (RING_PX - 1)][(ringX + (X)) & (RING_PX - 1)] : below[J][X])
+ #else
+ static inline bool objTaken(int j, int x) { return takenBuf[j][x] != 0; }
+@@ -2007,6 +2042,7 @@ static inline void markObjTaken(int j, int x) { takenBuf[j][x] = 1; }
+ #define OBJ_PRIO(J, X) prioBuf[J][X]
+ #define OBJ_LAYER(J, X) layerBuf[J][X]
+ #define OBJ_BELOW(J, X) below[J][X]
++static inline void putObj(uint32_t* dst, int stride, int j, int x, uint32_t c) { dst[j * stride + x] = c; }
+ #endif
+ 
+ /** The snapshot's ghosts over the rectangle, behind every real sprite and each other front first (takenBuf). */
+@@ -2043,7 +2079,7 @@ static void drawGhosts(const struct Snap* s, int cx, int cy, int x0, int y0, int
+                 if (!ci) continue;
+                 markObjTaken(J, X);
+                 if (g->prio > OBJ_PRIO(J, X)) continue;
+-                dst[J * stride + X] = wl & 0x20 ? brightness(pal[ci], 4) : pal[ci];
++                putObj(dst, stride, J, X, wl & 0x20 ? brightness(pal[ci], 4) : pal[ci]);
+                 holeBuf[J][X] = 0;
+             }
+         }
+@@ -2279,7 +2315,7 @@ static void drawObjects(const struct Snap* s, int cx, int cy, int x0, int y0, in
+                 markObjTaken(J, X);
+                 if (p[i].prio > OBJ_PRIO(J, X)) continue;
+                 uint32_t c = color(P[256 + p[i].pal * 16 + ci], alpha);
+-                dst[J * stride + X] = p[i].mode == 1 ? blend(c, OBJ_BELOW(J, X), OBJ_LAYER(J, X)) : wl & 0x20 ? brightness(c, 4) : c;
++                putObj(dst, stride, J, X, p[i].mode == 1 ? blend(c, OBJ_BELOW(J, X), OBJ_LAYER(J, X)) : wl & 0x20 ? brightness(c, 4) : c);
+                 holeBuf[J][X] = 0;
+             }
+         }
+@@ -2524,6 +2560,15 @@ static void drawBattleRegion(int x0, int y0, int x1, int y1, bool skipFrame, uin
+         int y = y0 + j;
+         if (y < 0 || y >= PK_WIDE_H) {
+             int e = y >= 0;
++            if (j > 0 && y != PK_WIDE_H) {   // every row above it is the same, and every one below (no sprite reaches them)
++                memcpy(&dst[j * stride], &dst[(j - 1) * stride], (size_t) w * sizeof(uint32_t));
++                memcpy(below[j], below[j - 1], (size_t) w * sizeof(uint32_t));
++                memcpy(prioBuf[j], prioBuf[j - 1], (size_t) w);
++                memcpy(layerBuf[j], layerBuf[j - 1], (size_t) w);
++                memcpy(takenBuf[j], takenBuf[j - 1], (size_t) w);
++                memcpy(holeBuf[j], holeBuf[j - 1], (size_t) w);
++                continue;
++            }
+             for (int x = 0; x < w; x++) {
+                 int cx = clampi(x0 + x, 0, PK_WIDE_W - 1);
+                 bool own = underHas[e][cx];
+@@ -2545,11 +2590,47 @@ static void drawBattleRegion(int x0, int y0, int x1, int y1, bool skipFrame, uin
+             repeats = battleBgRepeats(vram, scr);
+             if (repeats && (x0 < 0 || x1 > PK_WIDE_W)) lastBattleWays |= PK_WIDE_BATTLE_REPEATS;
+         }
++        bool fades = ((io(0x50) >> 6) & 3) >= 2;
+         for (int x = 0; x < w; x++) {
+             int sx = x0 + x, ci = 0;
+             if (skipFrame && onFrame(sx, y)) {
+-                holeBuf[j][x] = 0;
+-                takenBuf[j][x] = 1;
++                int n = PK_WIDE_W - sx < w - x ? PK_WIDE_W - sx : w - x;
++                memset(&holeBuf[j][x], 0, (size_t) n);
++                memset(&takenBuf[j][x], 1, (size_t) n);
++                x += n - 1;
++                continue;
++            }
++            if ((sx < 0 || sx >= PK_WIDE_W) && !fades
++                    && (y >= BATTLE_TEXT_TOP || !(repeats || offBg3 || broken[sx >= PK_WIDE_W]))) {
++                // A side's run, its window the edge column's all along (windowLayers): BG3 a tile at a time, as below.
++                int n = sx < 0 ? (-sx < w - x ? -sx : w - x) : w - x;
++                bool shows = (disp & 0x0800) && (windowLayers(sx, y) & 8) && y < BATTLE_TEXT_TOP;
++                uint32_t back = color(P[0], alpha);
++                uint8_t prio = (uint8_t) (cnt & 3);
++                for (int k = 0; k < n;) {
++                    int mx = (sx + k + hofs) & 511, run = 8 - (mx & 7) < n - k ? 8 - (mx & 7) : n - k;
++                    uint32_t bits = 0;   // the tile's row, 4 bits a pixel, the leftmost lowest
++                    int pal = 0;
++                    bool flip = false;
++                    if (shows) {
++                        uint16_t e = le16(vram + scr + (uint32_t) (mx >> 8) * 0x800 + 2 * (uint32_t) (((my >> 3) & 31) * 32 + ((mx >> 3) & 31)));
++                        int py = e & 0x800 ? 7 - (my & 7) : my & 7;
++                        uint32_t off = chr + (e & 0x3FFu) * 32 + (uint32_t) (py * 4);
++                        if (off + 3 < 0x10000) bits = (uint32_t) vram[off] | (uint32_t) vram[off + 1] << 8 | (uint32_t) vram[off + 2] << 16 | (uint32_t) vram[off + 3] << 24;
++                        pal = (e >> 12) * 16;
++                        flip = e & 0x400;
++                    }
++                    for (int q = 0; q < run; q++, k++) {
++                        int px = (mx & 7) + q, c = (int) (bits >> (4 * (flip ? 7 - px : px)) & 15);
++                        uint32_t c32 = c ? color(P[pal + c], alpha) : back;
++                        dst[j * stride + x + k] = below[j][x + k] = c32;
++                        prioBuf[j][x + k] = c ? prio : 4;
++                        layerBuf[j][x + k] = c ? 3 : 5;
++                        takenBuf[j][x + k] = 0;
++                        holeBuf[j][x + k] = !c;
++                    }
++                }
++                x += n - 1;
+                 continue;
+             }
+             uint16_t e = 0;
+@@ -2703,20 +2784,90 @@ static bool menuPixel(int sx, int y, uint32_t alpha, uint32_t* out) {
+     return true;
+ }
+ 
++// The back layer's lines as drawn: the colour (the backdrop's where the layer is transparent) and whether the layer has
++// a pixel there. drawMenuRegion works each pixel it needs out once: the patterns and the margins read them from here.
++static uint32_t menuPx[PK_WIDE_H][PK_WIDE_W];
++static uint8_t menuHas[PK_WIDE_H][PK_WIDE_W];
++
++static void menuLine(int y, int from, int to, uint32_t alpha) {
++    for (int x = from; x < to; x++) {
++        uint32_t c;
++        bool has = menuPixel(x, y, alpha, &c);
++        if (!has) {
++            c = color(P[0], alpha);
++            if (windowLayers(x, y) & 0x20) c = brightness(c, 5);
++        }
++        menuPx[y][x] = c;
++        menuHas[y][x] = has;
++    }
++}
++
+ /** How many pixels the back layer repeats every, at screen row y, along `from` (a column just inside the frame's
+  * edge) going inwards by `dir`: the smallest of 8..32 whose shifted copy matches the next 32 pixels - else 0. */
+-static int menuPeriod(int y, int from, int dir, uint32_t alpha) {
+-    uint32_t px[64];
+-    bool has[64];
+-    for (int k = 0; k < 64; k++) has[k] = menuPixel(from + dir * k, y, alpha, &px[k]);
++static int menuPeriod(int y, int from, int dir) {
++    const uint32_t* px = &menuPx[y][from];
++    const uint8_t* has = &menuHas[y][from];
+     for (int p = 8; p <= 32; p += 8) {
+         bool same = true;
+-        for (int k = 0; k < 32 && same; k++) same = has[k] == has[k + p] && (!has[k] || px[k] == px[k + p]);
++        for (int k = 0; k < 32 && same; k++) {
++            int a = dir * k, b = dir * (k + p);
++            same = has[a] == has[b] && (!has[a] || px[a] == px[b]);
++        }
+         if (same) return p;
+     }
+     return 0;
+ }
+ 
++// What the margins beside a menu were last drawn from. Most frames of a menu change nothing they show, and working the
++// back layer out again took a slow handheld (a Cortex-A9) most of its frame: the same again keeps the last ones (raw).
++#define MENU_PALS 8
++static struct MenuKept {
++    int x0, y0, x1, y1, bg;
++    uint32_t alpha;
++    uint16_t io[PK_WIDE_H][LINE_REGS / 2];
++    uint16_t pal[MENU_PALS][256];
++    uint8_t palOf[PK_WIDE_H], covered[PK_WIDE_H];
++    uint8_t vram[0x10000];
++} menuKept;
++static bool menuKeptOk;   // raw still holds them
++
++/** True when they are as they were; else noted for the next frame. */
++static bool menuSame(int x0, int y0, int x1, int y1, uint32_t alpha, const uint32_t* frame) {
++    struct MenuKept* k = &menuKept;
++    bool same = menuKeptOk && k->x0 == x0 && k->y0 == y0 && k->x1 == x1 && k->y1 == y1 && k->bg == menuBg && k->alpha == alpha;
++    bool fits = true;
++    k->x0 = x0; k->y0 = y0; k->x1 = x1; k->y1 = y1; k->bg = menuBg; k->alpha = alpha;
++    const uint16_t* last = NULL;
++    int n = -1;
++    for (int y = 0; y < PK_WIDE_H; y++) {
++        useLine(y);
++        if (P != last) {
++            last = P;
++            if (n + 1 < MENU_PALS) n++;
++            else fits = false;
++            if (!same || memcmp(k->pal[n], P, sizeof(k->pal[0]))) {
++                same = false;
++                memcpy(k->pal[n], P, sizeof(k->pal[0]));
++            }
++        }
++        uint8_t covered = !frame ? 0 : ((frame[y * PK_WIDE_W] & 0xFC000000u) != 0xFC000000u) |
++            ((frame[y * PK_WIDE_W + PK_WIDE_W - 1] & 0xFC000000u) != 0xFC000000u) << 1;
++        if (!same || k->palOf[y] != n || k->covered[y] != covered || memcmp(k->io[y], R, sizeof(k->io[0]))) {
++            same = false;
++            k->palOf[y] = (uint8_t) n;
++            k->covered[y] = covered;
++            memcpy(k->io[y], R, sizeof(k->io[0]));
++        }
++    }
++    if (!same || memcmp(k->vram, G->video.vram, sizeof(k->vram))) {
++        same = false;
++        memcpy(k->vram, G->video.vram, sizeof(k->vram));
++    }
++    useLive();
++    menuKeptOk = fits;
++    return same && fits;
++}
++
+ /** EXPAND MENUS off (the default): beside a menu screen (the bag, the Pokedex, the trainer card, a battle's party) the
+  * window is plain black, not the menu's back layer carried on - its edge tiles repeated read as stripes and glitches
+  * there (players' reports, 2026-11-30). The field and battles stay wide either way. */
+@@ -2742,19 +2893,29 @@ static void drawMenuBars(int x0, int y0, int x1, int y1, uint32_t* dst, int stri
+  * palette's never-seen magenta: the strips were bright pink (GitHub #116). */
+ static void drawMenuRegion(int x0, int y0, int x1, int y1, bool skipFrame, uint32_t* dst, int stride, uint32_t alpha, const uint32_t* frame) {
+     int w = x1 - x0, h = y1 - y0;
++    if (skipFrame && x0 >= 0 && y0 >= 0 && x1 <= PK_WIDE_W && y1 <= PK_WIDE_H) {   // nothing past the frame
++        for (int j = 0; j < h; j++) memset(holeBuf[j], 0, (size_t) w);
++        return;
++    }
++    // The columns the patterns are found in (menuPeriod reads 64 in from each edge); the rows that go on above and
++    // below the frame, or the whole picture where it's wanted, all of them.
++    for (int y = 0; y < PK_WIDE_H; y++) {
++        bool whole = !skipFrame || (y == 0 && y0 < 0) || (y == PK_WIDE_H - 1 && y1 > PK_WIDE_H);
++        menuLine(y, 0, whole ? PK_WIDE_W : 64, alpha);
++        if (!whole) menuLine(y, PK_WIDE_W - 64, PK_WIDE_W, alpha);
++    }
+     static bool coveredL[PK_WIDE_H], coveredR[PK_WIDE_H];
+     for (int y = 0; y < PK_WIDE_H; y++) {
+-        uint32_t c;
+-        coveredL[y] = frame && (frame[y * PK_WIDE_W] & 0xFC000000u) != 0xFC000000u && !menuPixel(0, y, alpha, &c);
+-        coveredR[y] = frame && (frame[y * PK_WIDE_W + PK_WIDE_W - 1] & 0xFC000000u) != 0xFC000000u && !menuPixel(PK_WIDE_W - 1, y, alpha, &c);
++        coveredL[y] = frame && (frame[y * PK_WIDE_W] & 0xFC000000u) != 0xFC000000u && !menuHas[y][0];
++        coveredR[y] = frame && (frame[y * PK_WIDE_W + PK_WIDE_W - 1] & 0xFC000000u) != 0xFC000000u && !menuHas[y][PK_WIDE_W - 1];
+     }
+     // Per row and side: the pattern's width, and the row it's taken from - a row whose edge doesn't repeat (a button,
+     // a panel's corner reaching it) borrows the nearest one that does, so the backdrop goes on behind it; with none
+     // anywhere, the edge tile column itself goes on.
+     static int periodL[PK_WIDE_H], periodR[PK_WIDE_H], rowL[PK_WIDE_H], rowR[PK_WIDE_H];
+     for (int y = 0; y < PK_WIDE_H; y++) {
+-        periodL[y] = menuPeriod(y, 0, 1, alpha);
+-        periodR[y] = menuPeriod(y, PK_WIDE_W - 1, -1, alpha);
++        periodL[y] = menuPeriod(y, 0, 1);
++        periodR[y] = menuPeriod(y, PK_WIDE_W - 1, -1);
+     }
+     for (int side = 0; side < 2; side++) {
+         int* per = side ? periodR : periodL;
+@@ -2772,34 +2933,41 @@ static void drawMenuRegion(int x0, int y0, int x1, int y1, bool skipFrame, uint3
+             per[y] = per[y] ? per[y] : p ? -p : -8;   // negative: borrowed (kept apart from the rows found)
+         }
+     }
++    int xl = clampi(0, x0, x1), xr = clampi(PK_WIDE_W, xl, x1);   // left of the frame, over it, right of it
+     for (int j = 0; j < h; j++) {
+         int y = y0 + j, fy = clampi(y, 0, PK_WIDE_H - 1);
+-        for (int x = 0; x < w; x++) {
+-            int sx = x0 + x;
+-            if (skipFrame && onFrame(sx, y)) {
+-                holeBuf[j][x] = 0;
+-                continue;
+-            }
+-            int fx = sx, ry = fy;
+-            if (sx < 0) {                                                       // the left edge's pattern
+-                int pl = abs(periodL[fy]);
+-                ry = rowL[fy];
+-                fx = ((sx % pl) + pl) % pl;
+-            } else if (sx >= PK_WIDE_W) {
+-                int pr = abs(periodR[fy]);
+-                ry = rowR[fy];
+-                fx = PK_WIDE_W - 1 - (((PK_WIDE_W - 1 - sx) % pr) + pr) % pr;
++        uint32_t* to = dst + j * stride;
++        uint8_t* hole = holeBuf[j];
++        if (j > 0 && (y < 0 || y >= PK_WIDE_H) && y != PK_WIDE_H) {   // above / below it every row is the same
++            memcpy(to, to - stride, (size_t) w * sizeof(uint32_t));
++            memcpy(hole, holeBuf[j - 1], (size_t) w);
++            continue;
++        }
++        if (xl > x0) {                                                     // the left edge's pattern
++            int pl = abs(periodL[fy]), fx = ((x0 % pl) + pl) % pl;
++            const uint32_t* px = menuPx[rowL[fy]];
++            const uint8_t* has = menuHas[rowL[fy]];
++            for (int x = x0; x < xl; x++) {
++                to[x - x0] = px[fx];
++                hole[x - x0] = !has[fx] && coveredL[fy];
++                if (++fx == pl) fx = 0;
+             }
+-            uint32_t c;
+-            bool hole = false;
+-            if (!menuPixel(fx, ry, alpha, &c)) {
+-                hole = sx < 0 ? coveredL[fy] : sx >= PK_WIDE_W && coveredR[fy];
+-                useLine(ry);
+-                c = color(P[0], alpha);
+-                if (windowLayers(fx, ry) & 0x20) c = brightness(c, 5);
++        }
++        if (skipFrame && y == fy) {
++            memset(hole + (xl - x0), 0, (size_t) (xr - xl));
++        } else if (xr > xl) {
++            memcpy(to + (xl - x0), &menuPx[fy][xl], (size_t) (xr - xl) * sizeof(uint32_t));
++            memset(hole + (xl - x0), 0, (size_t) (xr - xl));
++        }
++        if (x1 > xr) {
++            int pr = abs(periodR[fy]), back = (((PK_WIDE_W - 1 - xr) % pr) + pr) % pr;
++            const uint32_t* px = menuPx[rowR[fy]] + PK_WIDE_W - 1;
++            const uint8_t* has = menuHas[rowR[fy]] + PK_WIDE_W - 1;
++            for (int x = xr; x < x1; x++) {
++                to[x - x0] = px[-back];
++                hole[x - x0] = !has[-back] && coveredR[fy];
++                if (--back < 0) back = pr - 1;
+             }
+-            dst[j * stride + x] = c;
+-            holeBuf[j][x] = hole;
+         }
+     }
+     useLive();
+@@ -4371,7 +4539,7 @@ static void drawPartnerFrame(int frame, int gx, int gy, int x0, int y0, int x1,
+             if (!ci) continue;
+             markObjTaken(J, X);
+             if (partnerDraw.prio > prioBuf[J][X]) continue;
+-            dst[J * stride + X] = wl & 0x20 ? brightness(pal[ci], 4) : pal[ci];
++            putObj(dst, stride, J, X, wl & 0x20 ? brightness(pal[ci], 4) : pal[ci]);
+             holeBuf[J][X] = 0;
+         }
+     }
+@@ -5217,17 +5385,98 @@ static void cellDraw(const struct Snap* s, int wx, int wy, int enabled, uint32_t
+         mapSpan(s, wx, wy + r, 8, enabled, cs, ps, ls);
+         for (int k = 0; k < 8; k++) {
+             ringPx[y][x + k] = color(cs[k], alpha);
++            ring565[y][x + k] = to565(ringPx[y][x + k]);
+             ringMeta[y][x + k] = (uint8_t) (ps[k] << 4 | ls[k]);
+         }
+     }
+ }
+ 
++/** memcpy, reading ahead: a window's worth is more than a small processor's cache holds, and the C library's own waits
++ * for every line of it there. */
++static inline void copyPixels(void* to, const void* from, size_t bytes) {
++    uint8_t* d = to;
++    const uint8_t* p = from;
++#ifdef __ARM_NEON
++    for (; bytes >= 64; bytes -= 64, d += 64, p += 64) {
++        __builtin_prefetch(p + 256);
++        __builtin_prefetch(p + 288);
++        uint8x16_t a = vld1q_u8(p), b = vld1q_u8(p + 16), c = vld1q_u8(p + 32), e = vld1q_u8(p + 48);
++        vst1q_u8(d, a);
++        vst1q_u8(d + 16, b);
++        vst1q_u8(d + 32, c);
++        vst1q_u8(d + 48, e);
++    }
++#endif
++    if (bytes) memcpy(d, p, bytes);
++}
++
+ /** n of the cache's pixels from world (wx, wy) on. */
+ static void ringRow(uint32_t* to, int wx, int wy, int n) {
+     const uint32_t* row = ringPx[wy & (RING_PX - 1)];
+     int x = wx & (RING_PX - 1), first = RING_PX - x < n ? RING_PX - x : n;
+-    memcpy(to, row + x, (size_t) first * sizeof(uint32_t));
+-    if (first < n) memcpy(to + first, row, (size_t) (n - first) * sizeof(uint32_t));
++    copyPixels(to, row + x, (size_t) first * sizeof(uint32_t));
++    if (first < n) copyPixels(to + first, row, (size_t) (n - first) * sizeof(uint32_t));
++}
++
++/** The same in 565. */
++static void ringRow565(uint16_t* to, int wx, int wy, int n) {
++    const uint16_t* row = ring565[wy & (RING_PX - 1)];
++    int x = wx & (RING_PX - 1), first = RING_PX - x < n ? RING_PX - x : n;
++    copyPixels(to, row + x, (size_t) first * sizeof(uint16_t));
++    if (first < n) copyPixels(to + first, row, (size_t) (n - first) * sizeof(uint16_t));
++}
++
++static void (*hostSplit)(void (*fn)(void* arg, int from, int to), void* arg, int n);
++
++void pk_wide_split(void (*split)(void (*fn)(void* arg, int from, int to), void* arg, int n)) { hostSplit = split; }
++
++/** The window's rows [from, to): the map either side of the frame, the frame itself unless the host puts it in. */
++struct CacheRows {
++    const uint32_t* frame;
++    uint32_t* out;
++    struct PkWideView v;
++    int cx, cy, left, mid;
++    bool copyFrame;
++};
++static void cacheRows(void* arg, int from, int to) {
++    const struct CacheRows* c = arg;
++    struct PkWideView v = c->v;
++    for (int j = from; j < to; j++) {
++        int Y = v.y + j;
++        uint32_t* row = c->out + j * v.w;
++        if (Y < 0 || Y >= PK_WIDE_H) {
++            ringRow(row, c->cx + v.x, c->cy + Y, v.w);
++            continue;
++        }
++        ringRow(row, c->cx + v.x, c->cy + Y, c->left);
++        if (c->copyFrame) memcpy(row + c->left, c->frame + Y * PK_WIDE_W + (v.x > 0 ? v.x : 0), (size_t) c->mid * sizeof(uint32_t));
++        ringRow(row + c->left + c->mid, c->cx + v.x + c->left + c->mid, c->cy + Y, v.w - c->left - c->mid);
++    }
++}
++
++static void cacheRows565(void* arg, int from, int to) {
++    const struct CacheRows* c = arg;
++    struct PkWideView v = c->v;
++    for (int j = from; j < to; j++) {
++        int Y = v.y + j;
++        uint16_t* row = directTo + j * v.w;
++        if (Y < 0 || Y >= PK_WIDE_H) {
++            ringRow565(row, c->cx + v.x, c->cy + Y, v.w);
++            continue;
++        }
++        ringRow565(row, c->cx + v.x, c->cy + Y, c->left);
++        if (c->mid) directRow(row + c->left, c->frame + Y * PK_WIDE_W + (v.x > 0 ? v.x : 0), (unsigned) c->mid);
++        ringRow565(row + c->left + c->mid, c->cx + v.x + c->left + c->mid, c->cy + Y, v.w - c->left - c->mid);
++    }
++}
++static struct CacheRows directRows;   // what pk_wide_fill draws again
++
++void pk_wide_fill(void) {
++    if (!directLast) return;
++    directLast = false;
++    if (hostSplit) hostSplit(cacheRows, &directRows, directRows.v.h);
++    else cacheRows(&directRows, 0, directRows.v.h);
++    for (int i = 0; i < directN; i++) directRows.out[directPuts[i].at] = directPuts[i].c;
+ }
+ 
+ /** The window from the cache: what changed drawn, the rows copied, the sprites over them. */
+@@ -5344,17 +5593,18 @@ static void cacheDraw(const struct Snap* s, const uint32_t* frame, uint32_t* out
+     if (ftY0 > v.h) ftY0 = v.h;
+     if (ftY1 > v.h) ftY1 = v.h;
+     if (ftY1 < ftY0) ftY1 = ftY0;
+-    for (int j = 0; j < v.h; j++) {
+-        int Y = v.y + j;
+-        uint32_t* row = out + j * v.w;
+-        if (Y < 0 || Y >= PK_WIDE_H) {
+-            ringRow(row, cx + v.x, cy + Y, v.w);
+-            continue;
+-        }
+-        ringRow(row, cx + v.x, cy + Y, left);
+-        if (!holeWanted || copyFrame) memcpy(row + left, frame + Y * PK_WIDE_W + (v.x > 0 ? v.x : 0), (size_t) mid * sizeof(uint32_t));
+-        ringRow(row + left + mid, cx + v.x + left + mid, cy + Y, v.w - left - mid);
+-    }
++    // A full-width bar's rows go on from the frame's edge (below): not worth a second way of doing it.
++    uint8_t bars[PK_WIDE_H];
++    barRows(bars);
++    bool anyBar = memchr(bars, 1, sizeof(bars)) != NULL;
++    struct CacheRows rows = { frame, out, v, cx, cy, left, mid, !holeWanted || copyFrame };
++    directOn = directTo && !laterOn && !copyFrame && !holeWanted && !anyBar;
++    directLast = directOn;
++    directRows = rows;
++    directN = 0;
++    void (*draw)(void*, int, int) = directOn ? cacheRows565 : cacheRows;
++    if (hostSplit) hostSplit(draw, &rows, v.h);
++    else draw(&rows, 0, v.h);
+     // The sprites past the frame, then a full-width bar's rows go on with the row's own edge pixel (markBarRows).
+     ringOn = true;
+     ringX = cx + v.x;
+@@ -5362,10 +5612,8 @@ static void cacheDraw(const struct Snap* s, const uint32_t* frame, uint32_t* out
+     useLive();
+     frameTaken = true;
+     drawObjects(s, cx, cy, v.x, v.y, v.x + v.w, v.y + v.h, out, v.w, alpha);
+-    ringOn = false;
+-    uint8_t bars[PK_WIDE_H];
+-    barRows(bars);
+-    for (int j = 0; j < v.h; j++) {
++    ringOn = directOn = false;
++    for (int j = 0; j < v.h && anyBar; j++) {
+         int Y = v.y + j;
+         if (Y < 0 || Y >= PK_WIDE_H || !bars[Y]) continue;
+         needFrame();
+@@ -5504,6 +5752,8 @@ static void fullDraw(const struct FullView* f) {
+     }
+ #endif
+     if (valid || battle || menu) {
++        bool wideMenu = menu && !valid && !battle && !menuBars, kept = false;
++        if (!wideMenu) menuKeptOk = false;
+         if (valid) {
+             const struct Snap* s = &snaps[bestSnap];
+             drawRegion(s, bestCx, bestCy, bestH, bestV, v.x, v.y, v.x + v.w, v.y + v.h, true, &raw[0][0], BUF_W, alpha);
+@@ -5513,9 +5763,10 @@ static void fullDraw(const struct FullView* f) {
+         } else if (menuBars) {
+             drawMenuBars(v.x, v.y, v.x + v.w, v.y + v.h, &raw[0][0], BUF_W, alpha);
+         } else {
+-            drawMenuRegion(v.x, v.y, v.x + v.w, v.y + v.h, true, &raw[0][0], BUF_W, alpha, frame);
++            kept = menuSame(v.x, v.y, v.x + v.w, v.y + v.h, alpha, frame);
++            if (!kept) drawMenuRegion(v.x, v.y, v.x + v.w, v.y + v.h, true, &raw[0][0], BUF_W, alpha, frame);
+         }
+-        for (int j = 0; j < v.h; j++) memcpy(rawHole[j], holeBuf[j], (size_t) v.w);
++        for (int j = 0; j < v.h && !kept; j++) memcpy(rawHole[j], holeBuf[j], (size_t) v.w);
+         rawView = v;
+         if (centre) {
+             if (valid) drawRegion(&snaps[bestSnap], bestCx, bestCy, bestH, bestV, 0, 0, PK_WIDE_W, PK_WIDE_H, false, centre, PK_WIDE_W, alpha);
+@@ -5663,6 +5914,9 @@ static int viewInner(struct mCore* core, const uint32_t* frame, uint32_t* out, s
+     uint32_t alpha = frame[0] & 0xFF000000;
+     if (!core || core->platform(core) != mPLATFORM_GBA || !configured) {
+         needFrame();
++#ifdef PK_WIDE_CACHE
++        directLast = false;
++#endif
+         for (int j = 0; j < v.h; j++)
+             for (int i = 0; i < v.w; i++) {
+                 int X = v.x + i, Y = v.y + j;
+@@ -5778,10 +6032,16 @@ static int viewInner(struct mCore* core, const uint32_t* frame, uint32_t* out, s
+ #ifdef PK_WIDE_CACHE
+     holeLeft = false;
+     int cacheBgs = 0;
+-    if (cacheMode && valid && !centre && !overlay && !overlayDim && !transition && !tintShown && mix >= 256 && rawView.w &&
++    // DAY AND NIGHT's tint is in the cache's key and its colours. Not where the view is drawn beside the next frame
++    // (pk_wide_later): the tint can be set again meanwhile.
++    if (cacheMode && valid && !centre && !overlay && !overlayDim && !transition && !(tintShown && laterOn) && mix >= 256 && rawView.w &&
+         v.w <= RING_PX - 8 && v.h <= RING_PX - 8 &&
+         cacheReady(io(0x14) & 0x1FF, io(0x16) & 0x1FF, bestH, bestV, &cacheBgs)) {
++#ifdef PD_ARMGBA
++        tilesCompared();
++#else
+         if (lineHookless) tilesCompared();
++#endif
+         tileSide ^= 1;
+         // A flight's camera offset moves the area sign with it: kept still as the full draw does (flyLabel), its pixels
+         // read now, while the frame's line registers are this frame's.
+@@ -5802,12 +6062,17 @@ static int viewInner(struct mCore* core, const uint32_t* frame, uint32_t* out, s
+     if (cachedLast) {
+         // The rebuild takes over: its last scene is what the cache last showed.
+         cachedLast = false;
++        menuKeptOk = false;
++        pk_wide_fill();
+         rawView = cachedView;
+         for (int j = 0; j < cachedView.h; j++) {
+             memcpy(raw[j], cachedOut + j * cachedView.w, (size_t) cachedView.w * sizeof(uint32_t));
+             memset(rawHole[j], 0, (size_t) cachedView.w);
+         }
+     }
++#endif
++#ifdef PK_WIDE_CACHE
++    directLast = false;   // drawn whole, into `out`
+ #endif
+     PW_MARK(pw3);
+     PW_ADD(1, pw2, pw3);
+diff --git a/shared/src/commonMain/cpp/pk_wide.h b/shared/src/commonMain/cpp/pk_wide.h
+index e6f0cd666..bc3a81fd5 100644
+--- a/shared/src/commonMain/cpp/pk_wide.h
++++ b/shared/src/commonMain/cpp/pk_wide.h
+@@ -223,6 +223,14 @@ void pk_wide_flight_camera(int* x, int* y);
+ #ifdef PK_WIDE_CACHE
+ /** The margins kept between frames (a 3DS): 0 off, 1 on, 2 on with every animated cell redrawn at once. */
+ void pk_wide_cache(int mode);
++/** A host with processor cores to spare: `split` calls fn(arg, from, to) over 0..n in parts, some on other threads, and
++ * returns when all are done. The cached view's rows are copied with it. NULL (the default): one part, here. */
++void pk_wide_split(void (*split)(void (*fn)(void* arg, int from, int to), void* arg, int n));
++/** The next cached views straight into `to` (the view's size, 565; NULL: no more), the frame's own rows through `row`. When
++ * one was (pk_wide_directed), `out` has not been written: pk_wide_fill writes it, any time before the next view. */
++void pk_wide_direct(uint16_t* to, void (*row)(uint16_t* to, const uint32_t* from, unsigned n));
++int pk_wide_directed(void);
++void pk_wide_fill(void);
+ /** Frames drawn from the cache so far. */
+ int pk_wide_cache_hits(void);
+ // On: a cached view leaves the frame's own rectangle of `out` alone and the host fills it from the frame (a 3DS's draw
