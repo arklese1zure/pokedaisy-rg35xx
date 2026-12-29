@@ -23,14 +23,11 @@ Made and tested on MiaUI 3.0.2, the only system it has been tried on.
 | ----- | ----- |
 | FireRed | The most tested: walking, menus, battles, saving, sleep. |
 | Emerald, Heart and Soul 2.0.6 | Played for a while, including saving. |
-| Game Boy and Game Boy Color | Not tested on the console yet. |
+| Game Boy and Game Boy Color | Wario Land 3 starts and runs. No Pokémon game has been tested yet. |
 | Other GBA games PokeDaisy supports | Not tested. |
 
 At MiaUI's normal game speed, walking around with EXPAND (the wider view of the map) takes the core about 7 ms a frame at
 1x and 10 ms at 2x, out of the 16.5 ms available. The game can hitch briefly the first time it does something new.
-
-The console tests above used a build of MiaUI's player with small additions, which isn't included here. With MiaUI's
-standard player, these exact cores have only been tested on a PC so far.
 
 ### What doesn't work
 - **Achievements**: MiaUI doesn't know PokeDaisy's folders yet, so it finds none for them.
@@ -38,9 +35,8 @@ standard player, these exact cores have only been tested on a PC so far.
 - PokeDaisy's own save states, rewind and shaders: use MiaUI's save states and screen settings instead.
 
 ## Installation
-There's no ready-made download yet, so [build it](#building) first.
-
-1. Copy `PDGBA.pak` and `PDGBC.pak` from `build/paks` to `Emus` on the SD card (`/userdata/Emus`).
+1. Download the zip from [Releases](https://github.com/arklese1zure/pokedaisy-rg35xx/releases), or [build it](#building)
+   yourself. Copy `PDGBA.pak` and `PDGBC.pak` to `Emus` on the SD card (`/userdata/Emus`).
 2. In `Roms`, make the folders `PokeDaisy GBA (PDGBA)` and `PokeDaisy GBC (PDGBC)`. You can change the names, but keep the
    part in brackets.
 3. Put your GBA games in the first folder, and your Game Boy and Game Boy Color games in the second.
@@ -64,7 +60,8 @@ better tested than the default, armGBA.
 You can change these in MiaUI's in-game menu.
 
 ## Building
-You need Linux, Git and Podman or Docker. Only rootless Podman has been tested. The container uses the public Batocera RG35XX SDK, as MiaUI's own ports do.
+You need Linux, Git and Podman or Docker. Only rootless Podman has been tested. The container uses the public Batocera
+RG35XX SDK, as MiaUI's own ports do.
 
     podman build -t miaui-toolchain .
     ./build.sh
@@ -82,6 +79,7 @@ They're all in [`patches/pokedaisy-rg35xx.patch`](patches/pokedaisy-rg35xx.patch
   drawn straight into the final picture, and large pictures are shared between processor cores.
 - **Battles**: display interrupts with nothing to do are skipped, as in PokeDaisy's 3DS version.
 - **Menus**: the quick menu and the margins around game menus are redrawn only when something changes.
+- **Quick menu grid**: with ten or more buttons, it no longer runs off the top of the screen.
 - **HUD**: with EXPAND at 2x, it sits in the corners of the screen.
 
 `test/test_host.c` imitates MiaUI's player, for trying the cores on a PC with `qemu-arm`. The notes at the top of the file

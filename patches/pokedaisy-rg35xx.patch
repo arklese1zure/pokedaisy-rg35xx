@@ -668,6 +668,97 @@ index 57dd04e50..1117ff177 100644
    haveGameFrame = !(companion && !dualOn) && !quickOpen && !hudFocus;
    PF_T(td2);
    pf_add(PF_PRESENT, td2 - td1);
+diff --git a/linux/quick_menu.c b/linux/quick_menu.c
+index 03d71287e..392d62cd6 100644
+--- a/linux/quick_menu.c
++++ b/linux/quick_menu.c
+@@ -341,23 +341,41 @@ int quick_hit(int x, int y) { return hit_find(x, y); }
+ int quick_list_hit(int x, int y) { return hit_find(x, y); }
+ void quick_set_grid(bool grid) { gridMode = grid; }
+ static bool square(void) { return !gridMode && pd_font_text_small(); }
+-static void grid_shape(int n, int w, int *cols, int *rows) {
+-  int fit = (w - 24 + TILE_GAP) / (TILE_W + TILE_GAP);
++#define GRID_NAME 52 // the room kept under the tiles, for the name
++struct grid { int cols, rows, gapX, gapY, tileH; };
++static struct grid grid_columns(int n, int w, int side, int gapX) {
++  int fit = (w - side + gapX) / (TILE_W + gapX);
+   if (fit < 1)
+     fit = 1;
+   if (fit > n)
+     fit = n;
+-  *rows = (n + fit - 1) / fit;
+-  *cols = (n + *rows - 1) / *rows;
++  struct grid g = {.gapX = gapX, .gapY = TILE_GAP, .tileH = TILE_H};
++  g.rows = (n + fit - 1) / fit;
++  g.cols = (n + g.rows - 1) / g.rows;
++  return g;
++}
++static int grid_height(const struct grid *g) { return g->rows * g->tileH + (g->rows - 1) * g->gapY + GRID_NAME; }
++/* Rows taller than the canvas ran off its top (ten tiles on 320x240): the tiles then go closer together, for one more
++ * column, and only if that isn't enough are they a little less tall. */
++static struct grid grid_shape(int n, int w, int h) {
++  struct grid g = grid_columns(n, w, 24, TILE_GAP);
++  if (n < 1 || grid_height(&g) <= h)
++    return g;
++  g = grid_columns(n, w, 12, 4);
++  if (grid_height(&g) > h) {
++    g.gapY = 4;
++    int most = (h - 4 - GRID_NAME - (g.rows - 1) * g.gapY) / g.rows;
++    g.tileH = most > TILE_H ? TILE_H : most < 36 ? 36 : most;
++  }
++  return g;
+ }
+ static void grid_place(int n, int i, int w, int h, int *x, int *y) {
+-  int cols, rows;
+-  grid_shape(n, w, &cols, &rows);
+-  int row = i / cols, count = n - row * cols;
+-  if (count > cols)
+-    count = cols;
+-  *x = (w - (count * TILE_W + (count - 1) * TILE_GAP)) / 2 + (i % cols) * (TILE_W + TILE_GAP);
+-  *y = (h - (rows * TILE_H + (rows - 1) * TILE_GAP + 52)) / 2 + row * (TILE_H + TILE_GAP);
++  const struct grid g = grid_shape(n, w, h);
++  int row = i / g.cols, count = n - row * g.cols;
++  if (count > g.cols)
++    count = g.cols;
++  *x = (w - (count * TILE_W + (count - 1) * g.gapX)) / 2 + (i % g.cols) * (TILE_W + g.gapX);
++  *y = (h - grid_height(&g)) / 2 + row * (g.tileH + g.gapY);
+ }
+ 
+ // The ring's tiles, all one size (UniformTiles): the widest label line's, set by quick_draw.
+@@ -519,7 +537,7 @@ static void measure(const struct quick_item *items, int n, int cw, int ch) {
+       w = lw + (square() ? 6 : 10);
+   }
+   ringW = gridMode ? TILE_W : w > TILE_W ? TILE_W : w;
+-  ringH = gridMode ? TILE_H : 24 + lines * LABEL_LINE + 3;
++  ringH = gridMode ? grid_shape(n, cw, ch).tileH : 24 + lines * LABEL_LINE + 3;
+   ringLines = gridMode ? 1 : lines;
+   if (square()) {
+     // The icon (16, 3 above), a pixel, the label's lines, 3 under them - as wide as tall, or as the widest line needs.
+@@ -536,10 +554,10 @@ static void measure(const struct quick_item *items, int n, int cw, int ch) {
+ int quick_step(int n, int sel, int dx, int dy, int w, int h) {
+   if (n <= 0)
+     return 0;
+-  int sx, sy, best = sel, score = 1 << 30, cols = 1, rows;
++  int sx, sy, best = sel, score = 1 << 30, cols = 1;
+   place(n, sel, w, h, &sx, &sy);
+   if (gridMode)
+-    grid_shape(n, w, &cols, &rows);
++    cols = grid_shape(n, w, h).cols;
+   for (int i = 0; i < n; i++) {
+     if (i == sel)
+       continue;
+@@ -621,9 +639,8 @@ bool quick_draw(struct pd_canvas *c, const struct pd_game *g, const struct quick
+     int w = (nw > ow ? nw : ow) + 16, h = note ? 40 : 24;
+     int x = (c->w - w) / 2, y = (c->h - h) / 2;
+     if (gridMode) { // under the tiles
+-      int cols, rows;
+-      grid_shape(n, c->w, &cols, &rows);
+-      y = (c->h - (rows * TILE_H + (rows - 1) * TILE_GAP + 52)) / 2 + rows * (TILE_H + TILE_GAP) + 6;
++      const struct grid g = grid_shape(n, c->w, c->h);
++      y = (c->h - grid_height(&g)) / 2 + g.rows * (g.tileH + g.gapY) + 6;
+     }
+     hud_panel(c, ink, x, y, w, h, 3);
+     pd_text(c, x + (w - nw) / 2, y + 4, name, text, shadow);
 diff --git a/shared/src/commonMain/cpp/pk_wide.c b/shared/src/commonMain/cpp/pk_wide.c
 index 4db1e598f..6660de05b 100644
 --- a/shared/src/commonMain/cpp/pk_wide.c

@@ -93,6 +93,7 @@ static bool env(unsigned cmd, void *data) {
     printf("frame %d: geometry %ux%u\n", frame, g->base_width, g->base_height);
     return true; }
   case RETRO_ENVIRONMENT_SET_MEMORY_MAPS: return true;
+  case 0x20001: return getenv("TH_FF") != NULL; // PD_ENV_SET_FAST_FORWARD: a player that has PokeDaisy's button
   default: return false;
   }
 }
