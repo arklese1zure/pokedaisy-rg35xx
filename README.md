@@ -23,11 +23,12 @@ Made and tested on MiaUI 3.0.2, the only system it has been tried on.
 | ----- | ----- |
 | FireRed | The most tested: walking, menus, battles, saving, sleep. |
 | Emerald, Heart and Soul 2.0.6 | Played for a while, including saving. |
-| Game Boy and Game Boy Color | Wario Land 3 starts and runs. No Pokémon game has been tested yet. |
+| Crystal | Played for a while: walking, menus, battles, the clock, sleep. |
+| Other Game Boy and Game Boy Color games | Wario Land 3 starts and runs. Others are untested. |
 | Other GBA games PokeDaisy supports | Not tested. |
 
 At MiaUI's normal game speed, walking around with EXPAND (the wider view of the map) takes the core about 7 ms a frame at
-1x and 10 ms at 2x, out of the 16.5 ms available. The game can hitch briefly the first time it does something new.
+1x and 10 ms at 2x, out of the 16.5 ms available. Crystal takes about 6 ms at 1x and 12 ms at 3x. The game can hitch briefly the first time it does something new.
 
 ### What doesn't work
 - **Achievements**: MiaUI doesn't know PokeDaisy's folders yet, so it finds none for them.
@@ -80,7 +81,9 @@ They're all in [`patches/pokedaisy-rg35xx.patch`](patches/pokedaisy-rg35xx.patch
 - **Battles**: display interrupts with nothing to do are skipped, as in PokeDaisy's 3DS version.
 - **Menus**: the quick menu and the margins around game menus are redrawn only when something changes.
 - **Quick menu grid**: with ten or more buttons, it no longer runs off the top of the screen.
-- **HUD**: with EXPAND at 2x, it sits in the corners of the screen.
+- **Game Boy games**: the coloured edges around battles and menus are worked out about ten times faster at 3x, and the wide
+  map is drawn faster too. The picture is the same.
+- **HUD**: with EXPAND zoomed out, it sits in the corners of the screen.
 
 `test/test_host.c` imitates MiaUI's player, for trying the cores on a PC with `qemu-arm`. The notes at the top of the file
 explain how to use it.

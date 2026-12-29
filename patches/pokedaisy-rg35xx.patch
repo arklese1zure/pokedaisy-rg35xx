@@ -113,6 +113,20 @@ index 000000000..94ca6061e
 +  }
 +}
 +void pd_agba_hblank_detach(void) { gbaHblankIrqHook = NULL; }
+diff --git a/libretro/pd_agba_stubs.c b/libretro/pd_agba_stubs.c
+index 2cdf902a0..ded0c8a63 100644
+--- a/libretro/pd_agba_stubs.c
++++ b/libretro/pd_agba_stubs.c
+@@ -37,6 +37,9 @@ int pk_wide_gb_knows(uint32_t crc) { (void)crc; return 0; }
+ int pk_wide_gb_configure(uint32_t crc) { (void)crc; return 0; }
+ void pk_wide_gb_reset(void) {}
+ void pk_wide_gb_snap(void) {}
++void pk_wide_gb_direct(uint16_t *to, void (*row)(uint16_t *to, const uint32_t *from, unsigned n)) { (void)to, (void)row; }
++int pk_wide_gb_directed(void) { return 0; }
++void pk_wide_gb_split(void (*split)(void (*fn)(void *arg, int from, int to), void *arg, int n)) { (void)split; }
+ int pk_wide_gb_scene(void) { return 0; }
+ int pk_wide_gb_in_battle(void) { return 0; }
+ int pk_wide_gb_in_menu(void) { return 0; }
 diff --git a/libretro/pd_agba_view.c b/libretro/pd_agba_view.c
 index 225f6c1f8..0c2c330df 100644
 --- a/libretro/pd_agba_view.c
@@ -148,7 +162,7 @@ index 494ae2067..d6bc53247 100644
  struct PdCore *pd_agba_core(void);
  
 diff --git a/libretro/pd_libretro.c b/libretro/pd_libretro.c
-index 57dd04e50..1117ff177 100644
+index 57dd04e50..b3b4cc59e 100644
 --- a/libretro/pd_libretro.c
 +++ b/libretro/pd_libretro.c
 @@ -128,10 +128,28 @@ static retro_input_state_t realInput;
@@ -369,7 +383,7 @@ index 57dd04e50..1117ff177 100644
    memset(out565, 0, (size_t)CW * CH * sizeof *out565);
    if (!outputBuffer || !gameW || !gameH)
      return;
-@@ -642,7 +794,32 @@ static void draw_game_fast(void) {
+@@ -642,7 +794,77 @@ static void draw_game_fast(void) {
  
  /* An overlay drawn over QUICK_CLEAR and finished (quick_finish): its alpha laid over the canvas at the
   * given integer scale, its top-left at (x, y) in canvas pixels. */
@@ -378,6 +392,51 @@ index 57dd04e50..1117ff177 100644
 +static void blend_overlay_spans(const uint32_t *px, int w, int h, int scale, int x0, int y0, const row_span *spans) {
 +  if (direct565 && spans && scale > 0 && x0 >= 0 && y0 >= 0 && x0 + w * scale <= CW && y0 + h * scale <= CH) {
 +    // The HUD on the usual frame, wholly on the canvas: the same sums, a source pixel at a time and without the divides.
++#ifdef __ARM_NEON
++    static uint8_t ch[4][CANVAS_MAX_W + 8]; // a row's blue, green, red and alpha, each pixel `scale` times
++    for (int sy = 0; sy < h; sy++) {
++      const uint32_t *row = px + (size_t)sy * w;
++      const int from = spans[sy].from, n = (spans[sy].to - from) * scale;
++      if (n <= 0)
++        continue;
++      for (int x = 0, i = 0; i < n; x++) {
++        const uint32_t p = row[from + x];
++        for (int k = 0; k < scale; k++, i++)
++          ch[0][i] = (uint8_t)p, ch[1][i] = (uint8_t)(p >> 8), ch[2][i] = (uint8_t)(p >> 16), ch[3][i] = (uint8_t)(p >> 24);
++      }
++      memset(ch[3] + n, 0, 8); // past the row's end nothing changes
++      const int room = CW - (x0 + from * scale); // whole eights only where the canvas's row has them
++      for (int k = 0; k < scale; k++) {
++        uint16_t *d = out565 + (size_t)(y0 + sy * scale + k) * CW + x0 + from * scale;
++        for (int x = 0; x < n; x += 8) {
++          const uint8x8_t al = vld1_u8(ch[3] + x), inv = vmvn_u8(al);
++          if (!vget_lane_u64(vreinterpret_u64_u8(al), 0))
++            continue;
++          uint16_t edge[8];
++          const bool last = x + 8 > room;
++          if (last)
++            memcpy(edge, d + x, (size_t)(room - x) * 2);
++          const uint16x8_t c = vld1q_u16(last ? edge : d + x);
++          uint8x8_t cr = vshrn_n_u16(c, 8), cg = vshrn_n_u16(c, 3), cb = vmovn_u16(vshlq_n_u16(c, 3));
++          cr = vsri_n_u8(cr, cr, 5), cg = vsri_n_u8(cg, cg, 6), cb = vsri_n_u8(cb, cb, 5); // from565
++#define MIX(c, p) /* (c * (255 - a) + p * a) / 255, exactly */ \
++  __extension__({ uint16x8_t m = vmlal_u8(vmull_u8(c, inv), vld1_u8(p), al); \
++                  vshrn_n_u16(vaddq_u16(vsraq_n_u16(m, m, 8), vdupq_n_u16(1)), 8); })
++          const uint8x8_t r = MIX(cr, ch[2] + x), g = MIX(cg, ch[1] + x), b = MIX(cb, ch[0] + x);
++#undef MIX
++          uint16x8_t o = vshll_n_u8(r, 8);
++          o = vsriq_n_u16(o, vshll_n_u8(g, 8), 5);
++          o = vsriq_n_u16(o, vshll_n_u8(b, 8), 11);
++          if (last) {
++            vst1q_u16(edge, o);
++            memcpy(d + x, edge, (size_t)(room - x) * 2);
++          } else
++            vst1q_u16(d + x, o);
++        }
++      }
++    }
++    return;
++#endif
 +    for (int y = 0; y < h * scale; y++) {
 +      const int sy = y / scale;
 +      const uint32_t *row = px + (size_t)sy * w;
@@ -403,7 +462,7 @@ index 57dd04e50..1117ff177 100644
    // A zero scale fills the output canvas, sampling the overlay with nearest-neighbor.
    const int width = scale ? w * scale : CW;
    const int height = scale ? h * scale : CH;
-@@ -651,11 +828,12 @@ static void blend_overlay(const uint32_t *px, int w, int h, int scale, int x0, i
+@@ -651,11 +873,12 @@ static void blend_overlay(const uint32_t *px, int w, int h, int scale, int x0, i
      if (cy < 0 || cy >= CH)
        continue;
      const uint32_t *row = px + (scale ? y / scale : y * h / height) * w;
@@ -418,7 +477,7 @@ index 57dd04e50..1117ff177 100644
        if (!a)
          continue;
        if (direct565) {
-@@ -683,6 +861,10 @@ static void blend_overlay(const uint32_t *px, int w, int h, int scale, int x0, i
+@@ -683,6 +906,10 @@ static void blend_overlay(const uint32_t *px, int w, int h, int scale, int x0, i
    }
  }
  
@@ -429,7 +488,7 @@ index 57dd04e50..1117ff177 100644
  /* One axis of an area-weighted resample: for each of n destination pixels, the source pixels it covers (at most 3, as
   * the menu is spread by at most 2x) and their share of it out of 256. */
  struct area_tap { int i[3], w[3], n; };
-@@ -751,6 +933,23 @@ static bool canDupe, haveGameFrame, repeatedFrame;
+@@ -751,6 +978,23 @@ static bool canDupe, haveGameFrame, repeatedFrame;
  static int frameFine = 1; // the companion filling the picture at the panel's pixels (fill_fine): its frame that much larger
  static bool companion; // over the game, or alone: its notices go at the top, clear of the buttons below
  static bool companionClosing; // closed and its button still held: the game stays paused, so the press never reaches it
@@ -453,7 +512,7 @@ index 57dd04e50..1117ff177 100644
  static void present(void) {
    if (messageFrames > 0 && noticeCorner && !companion) {
      // UNCAUGHT ALERT's, in a battle: a small box at the top right, clear of the battle's own text (as the 3DS's notices).
-@@ -2413,7 +2612,7 @@ static void hunt_tick(void) {
+@@ -2413,7 +2657,7 @@ static void hunt_tick(void) {
        notice(msg);
        messageFrames = f.repeat ? 180 : 300;
        if (!f.repeat) { // fast-forward and turbo stop for a shiny
@@ -462,7 +521,7 @@ index 57dd04e50..1117ff177 100644
            quick_ff_set(false);
          quickFf = false;
        }
-@@ -2484,7 +2683,7 @@ static void shiny_hunt_tick(void) {
+@@ -2484,7 +2728,7 @@ static void shiny_hunt_tick(void) {
    if (pd_hunt_active()) return; // a hunt going says it itself (hunt_tick)
    notice(msg);
    messageFrames = 300;
@@ -471,7 +530,7 @@ index 57dd04e50..1117ff177 100644
      quick_ff_set(false);
    quickFf = false;
  }
-@@ -2904,6 +3103,7 @@ static void draw_hints(void) {
+@@ -2904,6 +3148,7 @@ static void draw_hints(void) {
  /* The HUD over the game's own picture, a canvas pixel a game pixel: SIZE picks the mini HUD (SMALL, NORMAL) or the full
   * one (LARGE). */
  static void draw_hud(void) {
@@ -479,17 +538,22 @@ index 57dd04e50..1117ff177 100644
    hudNativeOn = false;
    int gs = game_scale(gameW, gameH);
    int ax = (CW - (int)gameW * gs) / 2, ay = (CH - (int)gameH * gs) / 2, aw = (int)gameW * gs, ah = (int)gameH * gs;
-@@ -2928,6 +3128,9 @@ static void draw_hud(void) {
+@@ -2928,6 +3173,14 @@ static void draw_hud(void) {
      canvas_for((int)gameW, (int)gameH, kind == CANVAS_MENU ? CANVAS_EXPAND : kind, 0, &bw, &bh);
      if (bw > 0 && bh > 0)
        w = bw, hh = bh;
 +    // ... and with no host to draw it, over the whole picture: it stood at the 1x picture's size in the middle of it.
-+    if (!hudHost && aw / w > scale && aw % w == 0 && ah % hh == 0 && aw / w == ah / hh)
-+      scale = aw / w;
++    // The largest whole scale that fits, laid out over all the picture (a Game Boy game's 1.5x step has no whole one).
++    if (!hudHost) {
++      const int k = aw / w < ah / hh ? aw / w : ah / hh;
++      if (k > scale)
++        scale = k;
++      w = aw / scale, hh = ah / scale;
++    }
    }
    if (!hudPixels)
      hudPixels = malloc((size_t)CANVAS_MAX_W * CANVAS_MAX_H * sizeof *hudPixels);
-@@ -2939,6 +3142,15 @@ static void draw_hud(void) {
+@@ -2939,6 +3192,15 @@ static void draw_hud(void) {
      pd_canvas_init(&hc, w, hh, hudPixels);
      hudShown = hud_draw(&hc, &game, &snap, &hudState, &settings, &hudHits);
      quick_finish(&hc);
@@ -505,7 +569,7 @@ index 57dd04e50..1117ff177 100644
      hudDrawnKey = key;
      hudW = w;
      hudH = hh;
-@@ -2971,7 +3183,7 @@ static void draw_hud(void) {
+@@ -2971,7 +3233,7 @@ static void draw_hud(void) {
    hudTH = hh * scale;
    hudScale = scale;
    if (hudShown)
@@ -514,7 +578,7 @@ index 57dd04e50..1117ff177 100644
  }
  
  
-@@ -3149,7 +3361,7 @@ static void speed_chip_sync(void) {
+@@ -3149,7 +3411,7 @@ static void speed_chip_sync(void) {
  
  /* After every game frame: pk_wide's RAM history, and (wideReady) this frame's window. */
  static void wide_tick(void) {
@@ -523,7 +587,7 @@ index 57dd04e50..1117ff177 100644
    flightFrame = false;
    if (!wideSupported && (!freeFlight || pk_flight_state() == PK_FLIGHT_IDLE))
      return;
-@@ -3157,8 +3369,7 @@ static void wide_tick(void) {
+@@ -3157,8 +3419,7 @@ static void wide_tick(void) {
    unsigned fh = wideSupported ? (unsigned)pk_wide_frame_h() : 160;
    PF_T(cv0);
    for (unsigned y = 0; y < fh; y++)
@@ -533,7 +597,7 @@ index 57dd04e50..1117ff177 100644
    if (freeFlight && pk_flight_state() != PK_FLIGHT_IDLE && fw == 240 && fh == 160) {
      // Its shadow, clouds and bird; with EXPAND drawing its picture next, the clouds go over that (pk_flight_draw_wide).
      pk_flight_draw(wideSource, 240, 160, 240, !(wideSupported && ASPECT() != PD_ASPECT_ORIGINAL));
-@@ -3173,13 +3384,24 @@ static void wide_tick(void) {
+@@ -3173,13 +3434,24 @@ static void wide_tick(void) {
    if (ASPECT() == PD_ASPECT_ORIGINAL) {
      // Nothing past the picture, but the scene still read (FLY's "on the field"): a one-pixel window.
      static uint32_t px;
@@ -558,7 +622,7 @@ index 57dd04e50..1117ff177 100644
    if (freeFlight)
      pk_flight_draw_wide(wideFrame, v.w, v.h, v.x, v.y); // FREE FLIGHT's clouds over the whole picture
    WIDE_CHECK(fw, fh, v);
-@@ -4160,7 +4382,11 @@ RETRO_API void retro_get_system_av_info(struct retro_system_av_info *info) {
+@@ -4160,7 +4432,11 @@ RETRO_API void retro_get_system_av_info(struct retro_system_av_info *info) {
    info->geometry.base_height = (unsigned)CH;
    info->geometry.max_width = (unsigned)CWMAX;
    info->geometry.max_height = (unsigned)CHMAX;
@@ -570,7 +634,7 @@ index 57dd04e50..1117ff177 100644
  }
  
  RETRO_API bool retro_load_game(const struct retro_game_info *g) {
-@@ -4204,7 +4430,10 @@ RETRO_API bool retro_load_game(const struct retro_game_info *g) {
+@@ -4204,7 +4480,10 @@ RETRO_API bool retro_load_game(const struct retro_game_info *g) {
    }
    frameLate = false;
    quickFf = false;
@@ -582,7 +646,7 @@ index 57dd04e50..1117ff177 100644
    // At the largest canvas the core ever lays out, not this panel's: the panel (and with it CWMAX) can change mid-game.
    // WINGS' larger canvas grows them (canvas_reserve).
    canvasCap = (size_t)CANVAS_MAX_W * CANVAS_MAX_H;
-@@ -4308,6 +4537,10 @@ RETRO_API bool retro_load_game(const struct retro_game_info *g) {
+@@ -4308,6 +4587,10 @@ RETRO_API bool retro_load_game(const struct retro_game_info *g) {
    gameW = gameH = 0;
    quickSel = 0;
    const bool plain = game.blocked != NULL; // removed at its maker's request: the game alone, none of what follows (pd_blocked.h)
@@ -593,7 +657,7 @@ index 57dd04e50..1117ff177 100644
    wideSupported = pk_wide_configure(plain ? 0 : crc) != 0;   // Polished Crystal 3.2.3 too (pk_wide_gb.c, by its CRC)
    wideReady = false;
    quickOpen = flyList = repelList = false; // before the canvas: an open menu doubles it (canvas_update)
-@@ -5988,6 +6221,7 @@ RETRO_API void retro_unload_game(void) {
+@@ -5988,6 +6271,7 @@ RETRO_API void retro_unload_game(void) {
    dualPixels = NULL;
    dualW = dualH = 0;
    dualOn = dualWasDown = dualBattleWas = false;
@@ -601,7 +665,7 @@ index 57dd04e50..1117ff177 100644
    free(out565);
    free(hudPixels);
    free(ovPixels);
-@@ -6733,8 +6967,9 @@ RETRO_API void retro_run(void) {
+@@ -6733,8 +7017,9 @@ RETRO_API void retro_run(void) {
      }
      quick[quickN++] = (struct quick_item){QUICK_SAVE_STATE, false, false, NULL, 0, 0, NULL};
      quick[quickN++] = (struct quick_item){QUICK_LOAD_STATE, false, false, stateThere ? NULL : "No state saved yet", 0, 0, NULL};
@@ -612,7 +676,7 @@ index 57dd04e50..1117ff177 100644
    if (host.hasHud && settings.hud)
      quick[quickN++] = (struct quick_item){QUICK_HUD, false, false, hudShown && hudHits.n ? NULL : "No HUD on screen", 0, 0, NULL};
    quick[quickN++] = (struct quick_item){QUICK_COMPANION, false, false, NULL, 0, 0, NULL};
-@@ -7256,6 +7491,9 @@ RETRO_API void retro_run(void) {
+@@ -7256,6 +7541,9 @@ RETRO_API void retro_run(void) {
      steady_tick(ff, runs);
    }
    ffShown = ff;
@@ -622,7 +686,7 @@ index 57dd04e50..1117ff177 100644
    if (battleInputOn && companion && pd_binput_busy(&gameInput))
      companion = false; // The native battle / Bag / party resumes with the selected action.
    // The companion as a window or on a second screen keeps the game running (its keys stay the companion's while focused).
-@@ -7264,6 +7502,11 @@ RETRO_API void retro_run(void) {
+@@ -7264,6 +7552,11 @@ RETRO_API void retro_run(void) {
    if (companionClosing && (companionBtn < 0 || !(held & 1u << companionBtn)))
      companionClosing = false;
    bool paused = (companion && !companionRuns) || hudFocus || (quickOpen && !flyAsk) || companionClosing;
@@ -634,7 +698,7 @@ index 57dd04e50..1117ff177 100644
    const bool expanded = wideSupported && ASPECT() != PD_ASPECT_ORIGINAL;
    const bool repeat = late && canDupe && haveGameFrame && !paused && !quickOpen &&
                        (!ff || (expanded && !repeatedFrame));
-@@ -7657,6 +7900,9 @@ RETRO_API void retro_run(void) {
+@@ -7657,6 +7950,9 @@ RETRO_API void retro_run(void) {
    }
    PF_T(td0);
    hudNativeOn = false; // the companion or the quick menu has the picture, not the HUD
@@ -644,7 +708,7 @@ index 57dd04e50..1117ff177 100644
    if (companion && !dualOn) {
      pd_ui_update(&ui, &snap);
      // STATES: its slots' times and pictures, read when the tab opens, when the companion reopens on it, and every
-@@ -7736,6 +7982,8 @@ RETRO_API void retro_run(void) {
+@@ -7736,6 +8032,8 @@ RETRO_API void retro_run(void) {
        pd_modern_suspend(true);
        pd_look_apply(&game, &settings);
      }
@@ -653,7 +717,7 @@ index 57dd04e50..1117ff177 100644
    } else if (quickOpen && ovPixels) {
      if (polishedActions && wideReady && ASPECT() != PD_ASPECT_ORIGINAL)
        draw_wide_quick_background();
-@@ -7844,7 +8092,13 @@ RETRO_API void retro_run(void) {
+@@ -7844,7 +8142,13 @@ RETRO_API void retro_run(void) {
      struct pd_companion_panel panel = {cvs, CW, CH};
      realEnv(PD_ENV_SET_COMPANION_PANEL, &panel);
    }
@@ -760,7 +824,7 @@ index 03d71287e..392d62cd6 100644
      hud_panel(c, ink, x, y, w, h, 3);
      pd_text(c, x + (w - nw) / 2, y + 4, name, text, shadow);
 diff --git a/shared/src/commonMain/cpp/pk_wide.c b/shared/src/commonMain/cpp/pk_wide.c
-index 4db1e598f..6660de05b 100644
+index 4db1e598f..f13386bd6 100644
 --- a/shared/src/commonMain/cpp/pk_wide.c
 +++ b/shared/src/commonMain/cpp/pk_wide.c
 @@ -25,6 +25,9 @@
@@ -783,7 +847,7 @@ index 4db1e598f..6660de05b 100644
  #endif
      followWrote(address);
      partnerWrote(address);
-@@ -1973,6 +1978,26 @@ static uint8_t laterSign[FL_SIGN_H][FL_SIGN_W];
+@@ -1973,6 +1978,27 @@ static uint8_t laterSign[FL_SIGN_H][FL_SIGN_W];
  static const uint32_t* cachedOut;   // a host may hand a different buffer each frame
  static int cacheHits;
  
@@ -804,13 +868,14 @@ index 4db1e598f..6660de05b 100644
 +void pk_wide_direct(uint16_t* to, void (*row)(uint16_t* to, const uint32_t* from, unsigned n)) {
 +    directTo = row ? to : NULL;
 +    directRow = row;
++    pk_wide_gb_direct(directTo, row);
 +}
-+int pk_wide_directed(void) { return directLast; }
++int pk_wide_directed(void) { return gbGame ? pk_wide_gb_directed() : directLast; }
 +
  int pk_wide_cache_hits(void) { return cacheHits; }
  
  void pk_wide_hole(int on) { holeWanted = on != 0; }
-@@ -2000,6 +2025,16 @@ static inline void markObjTaken(int j, int x) {
+@@ -2000,6 +2026,16 @@ static inline void markObjTaken(int j, int x) {
  
  #define OBJ_PRIO(J, X) (ringOn ? ringMeta[(ringY + (J)) & (RING_PX - 1)][(ringX + (X)) & (RING_PX - 1)] >> 4 : prioBuf[J][X])
  #define OBJ_LAYER(J, X) (ringOn ? ringMeta[(ringY + (J)) & (RING_PX - 1)][(ringX + (X)) & (RING_PX - 1)] & 15 : layerBuf[J][X])
@@ -827,7 +892,7 @@ index 4db1e598f..6660de05b 100644
  #define OBJ_BELOW(J, X) (ringOn ? ringPx[(ringY + (J)) & (RING_PX - 1)][(ringX + (X)) & (RING_PX - 1)] : below[J][X])
  #else
  static inline bool objTaken(int j, int x) { return takenBuf[j][x] != 0; }
-@@ -2007,6 +2042,7 @@ static inline void markObjTaken(int j, int x) { takenBuf[j][x] = 1; }
+@@ -2007,6 +2043,7 @@ static inline void markObjTaken(int j, int x) { takenBuf[j][x] = 1; }
  #define OBJ_PRIO(J, X) prioBuf[J][X]
  #define OBJ_LAYER(J, X) layerBuf[J][X]
  #define OBJ_BELOW(J, X) below[J][X]
@@ -835,7 +900,7 @@ index 4db1e598f..6660de05b 100644
  #endif
  
  /** The snapshot's ghosts over the rectangle, behind every real sprite and each other front first (takenBuf). */
-@@ -2043,7 +2079,7 @@ static void drawGhosts(const struct Snap* s, int cx, int cy, int x0, int y0, int
+@@ -2043,7 +2080,7 @@ static void drawGhosts(const struct Snap* s, int cx, int cy, int x0, int y0, int
                  if (!ci) continue;
                  markObjTaken(J, X);
                  if (g->prio > OBJ_PRIO(J, X)) continue;
@@ -844,7 +909,7 @@ index 4db1e598f..6660de05b 100644
                  holeBuf[J][X] = 0;
              }
          }
-@@ -2279,7 +2315,7 @@ static void drawObjects(const struct Snap* s, int cx, int cy, int x0, int y0, in
+@@ -2279,7 +2316,7 @@ static void drawObjects(const struct Snap* s, int cx, int cy, int x0, int y0, in
                  markObjTaken(J, X);
                  if (p[i].prio > OBJ_PRIO(J, X)) continue;
                  uint32_t c = color(P[256 + p[i].pal * 16 + ci], alpha);
@@ -853,7 +918,7 @@ index 4db1e598f..6660de05b 100644
                  holeBuf[J][X] = 0;
              }
          }
-@@ -2524,6 +2560,15 @@ static void drawBattleRegion(int x0, int y0, int x1, int y1, bool skipFrame, uin
+@@ -2524,6 +2561,15 @@ static void drawBattleRegion(int x0, int y0, int x1, int y1, bool skipFrame, uin
          int y = y0 + j;
          if (y < 0 || y >= PK_WIDE_H) {
              int e = y >= 0;
@@ -869,7 +934,7 @@ index 4db1e598f..6660de05b 100644
              for (int x = 0; x < w; x++) {
                  int cx = clampi(x0 + x, 0, PK_WIDE_W - 1);
                  bool own = underHas[e][cx];
-@@ -2545,11 +2590,47 @@ static void drawBattleRegion(int x0, int y0, int x1, int y1, bool skipFrame, uin
+@@ -2545,11 +2591,47 @@ static void drawBattleRegion(int x0, int y0, int x1, int y1, bool skipFrame, uin
              repeats = battleBgRepeats(vram, scr);
              if (repeats && (x0 < 0 || x1 > PK_WIDE_W)) lastBattleWays |= PK_WIDE_BATTLE_REPEATS;
          }
@@ -919,7 +984,7 @@ index 4db1e598f..6660de05b 100644
                  continue;
              }
              uint16_t e = 0;
-@@ -2703,20 +2784,90 @@ static bool menuPixel(int sx, int y, uint32_t alpha, uint32_t* out) {
+@@ -2703,20 +2785,90 @@ static bool menuPixel(int sx, int y, uint32_t alpha, uint32_t* out) {
      return true;
  }
  
@@ -1015,7 +1080,7 @@ index 4db1e598f..6660de05b 100644
  /** EXPAND MENUS off (the default): beside a menu screen (the bag, the Pokedex, the trainer card, a battle's party) the
   * window is plain black, not the menu's back layer carried on - its edge tiles repeated read as stripes and glitches
   * there (players' reports, 2026-11-30). The field and battles stay wide either way. */
-@@ -2742,19 +2893,29 @@ static void drawMenuBars(int x0, int y0, int x1, int y1, uint32_t* dst, int stri
+@@ -2742,19 +2894,29 @@ static void drawMenuBars(int x0, int y0, int x1, int y1, uint32_t* dst, int stri
   * palette's never-seen magenta: the strips were bright pink (GitHub #116). */
  static void drawMenuRegion(int x0, int y0, int x1, int y1, bool skipFrame, uint32_t* dst, int stride, uint32_t alpha, const uint32_t* frame) {
      int w = x1 - x0, h = y1 - y0;
@@ -1050,7 +1115,7 @@ index 4db1e598f..6660de05b 100644
      }
      for (int side = 0; side < 2; side++) {
          int* per = side ? periodR : periodL;
-@@ -2772,34 +2933,41 @@ static void drawMenuRegion(int x0, int y0, int x1, int y1, bool skipFrame, uint3
+@@ -2772,34 +2934,41 @@ static void drawMenuRegion(int x0, int y0, int x1, int y1, bool skipFrame, uint3
              per[y] = per[y] ? per[y] : p ? -p : -8;   // negative: borrowed (kept apart from the rows found)
          }
      }
@@ -1116,7 +1181,7 @@ index 4db1e598f..6660de05b 100644
          }
      }
      useLive();
-@@ -4371,7 +4539,7 @@ static void drawPartnerFrame(int frame, int gx, int gy, int x0, int y0, int x1,
+@@ -4371,7 +4540,7 @@ static void drawPartnerFrame(int frame, int gx, int gy, int x0, int y0, int x1,
              if (!ci) continue;
              markObjTaken(J, X);
              if (partnerDraw.prio > prioBuf[J][X]) continue;
@@ -1125,7 +1190,7 @@ index 4db1e598f..6660de05b 100644
              holeBuf[J][X] = 0;
          }
      }
-@@ -5217,17 +5385,98 @@ static void cellDraw(const struct Snap* s, int wx, int wy, int enabled, uint32_t
+@@ -5217,17 +5386,101 @@ static void cellDraw(const struct Snap* s, int wx, int wy, int enabled, uint32_t
          mapSpan(s, wx, wy + r, 8, enabled, cs, ps, ls);
          for (int k = 0; k < 8; k++) {
              ringPx[y][x + k] = color(cs[k], alpha);
@@ -1174,7 +1239,10 @@ index 4db1e598f..6660de05b 100644
 +
 +static void (*hostSplit)(void (*fn)(void* arg, int from, int to), void* arg, int n);
 +
-+void pk_wide_split(void (*split)(void (*fn)(void* arg, int from, int to), void* arg, int n)) { hostSplit = split; }
++void pk_wide_split(void (*split)(void (*fn)(void* arg, int from, int to), void* arg, int n)) {
++    hostSplit = split;
++    pk_wide_gb_split(split);
++}
 +
 +/** The window's rows [from, to): the map either side of the frame, the frame itself unless the host puts it in. */
 +struct CacheRows {
@@ -1226,7 +1294,7 @@ index 4db1e598f..6660de05b 100644
  }
  
  /** The window from the cache: what changed drawn, the rows copied, the sprites over them. */
-@@ -5344,17 +5593,18 @@ static void cacheDraw(const struct Snap* s, const uint32_t* frame, uint32_t* out
+@@ -5344,17 +5597,18 @@ static void cacheDraw(const struct Snap* s, const uint32_t* frame, uint32_t* out
      if (ftY0 > v.h) ftY0 = v.h;
      if (ftY1 > v.h) ftY1 = v.h;
      if (ftY1 < ftY0) ftY1 = ftY0;
@@ -1256,7 +1324,7 @@ index 4db1e598f..6660de05b 100644
      // The sprites past the frame, then a full-width bar's rows go on with the row's own edge pixel (markBarRows).
      ringOn = true;
      ringX = cx + v.x;
-@@ -5362,10 +5612,8 @@ static void cacheDraw(const struct Snap* s, const uint32_t* frame, uint32_t* out
+@@ -5362,10 +5616,8 @@ static void cacheDraw(const struct Snap* s, const uint32_t* frame, uint32_t* out
      useLive();
      frameTaken = true;
      drawObjects(s, cx, cy, v.x, v.y, v.x + v.w, v.y + v.h, out, v.w, alpha);
@@ -1269,7 +1337,7 @@ index 4db1e598f..6660de05b 100644
          int Y = v.y + j;
          if (Y < 0 || Y >= PK_WIDE_H || !bars[Y]) continue;
          needFrame();
-@@ -5504,6 +5752,8 @@ static void fullDraw(const struct FullView* f) {
+@@ -5504,6 +5756,8 @@ static void fullDraw(const struct FullView* f) {
      }
  #endif
      if (valid || battle || menu) {
@@ -1278,7 +1346,7 @@ index 4db1e598f..6660de05b 100644
          if (valid) {
              const struct Snap* s = &snaps[bestSnap];
              drawRegion(s, bestCx, bestCy, bestH, bestV, v.x, v.y, v.x + v.w, v.y + v.h, true, &raw[0][0], BUF_W, alpha);
-@@ -5513,9 +5763,10 @@ static void fullDraw(const struct FullView* f) {
+@@ -5513,9 +5767,10 @@ static void fullDraw(const struct FullView* f) {
          } else if (menuBars) {
              drawMenuBars(v.x, v.y, v.x + v.w, v.y + v.h, &raw[0][0], BUF_W, alpha);
          } else {
@@ -1291,7 +1359,17 @@ index 4db1e598f..6660de05b 100644
          rawView = v;
          if (centre) {
              if (valid) drawRegion(&snaps[bestSnap], bestCx, bestCy, bestH, bestV, 0, 0, PK_WIDE_W, PK_WIDE_H, false, centre, PK_WIDE_W, alpha);
-@@ -5663,6 +5914,9 @@ static int viewInner(struct mCore* core, const uint32_t* frame, uint32_t* out, s
+@@ -5640,6 +5895,9 @@ static int viewInner(struct mCore* core, const uint32_t* frame, uint32_t* out, s
+     if (laterJoin) laterJoin();
+     if (gbGame) {
+         needFrame();
++#ifdef PK_WIDE_CACHE
++        directLast = false;
++#endif
+         return pk_wide_gb_view(core, frame, out, v, centre);
+     }
+     realFrame = frame;
+@@ -5663,6 +5921,9 @@ static int viewInner(struct mCore* core, const uint32_t* frame, uint32_t* out, s
      uint32_t alpha = frame[0] & 0xFF000000;
      if (!core || core->platform(core) != mPLATFORM_GBA || !configured) {
          needFrame();
@@ -1301,7 +1379,7 @@ index 4db1e598f..6660de05b 100644
          for (int j = 0; j < v.h; j++)
              for (int i = 0; i < v.w; i++) {
                  int X = v.x + i, Y = v.y + j;
-@@ -5778,10 +6032,16 @@ static int viewInner(struct mCore* core, const uint32_t* frame, uint32_t* out, s
+@@ -5778,10 +6039,16 @@ static int viewInner(struct mCore* core, const uint32_t* frame, uint32_t* out, s
  #ifdef PK_WIDE_CACHE
      holeLeft = false;
      int cacheBgs = 0;
@@ -1319,7 +1397,7 @@ index 4db1e598f..6660de05b 100644
          tileSide ^= 1;
          // A flight's camera offset moves the area sign with it: kept still as the full draw does (flyLabel), its pixels
          // read now, while the frame's line registers are this frame's.
-@@ -5802,12 +6062,17 @@ static int viewInner(struct mCore* core, const uint32_t* frame, uint32_t* out, s
+@@ -5802,12 +6069,17 @@ static int viewInner(struct mCore* core, const uint32_t* frame, uint32_t* out, s
      if (cachedLast) {
          // The rebuild takes over: its last scene is what the cache last showed.
          cachedLast = false;
@@ -1338,7 +1416,7 @@ index 4db1e598f..6660de05b 100644
      PW_MARK(pw3);
      PW_ADD(1, pw2, pw3);
 diff --git a/shared/src/commonMain/cpp/pk_wide.h b/shared/src/commonMain/cpp/pk_wide.h
-index e6f0cd666..bc3a81fd5 100644
+index e6f0cd666..4f5955808 100644
 --- a/shared/src/commonMain/cpp/pk_wide.h
 +++ b/shared/src/commonMain/cpp/pk_wide.h
 @@ -223,6 +223,14 @@ void pk_wide_flight_camera(int* x, int* y);
@@ -1356,3 +1434,590 @@ index e6f0cd666..bc3a81fd5 100644
  /** Frames drawn from the cache so far. */
  int pk_wide_cache_hits(void);
  // On: a cached view leaves the frame's own rectangle of `out` alone and the host fills it from the frame (a 3DS's draw
+@@ -384,6 +392,11 @@ void pk_wide_gb_snap(void);   // pk_wide_jump's: the next drawn scene at full st
+ /** pk_wide_view's twin; `out` NULL = pk_wide_skip's (only the RAM after the frame is kept). */
+ int pk_wide_gb_view(struct mCore* core, const uint32_t* frame, uint32_t* out, struct PkWideView view, uint32_t* centre);
+ /** pk_wide_glow's twin for a Game Boy game: the frame over its menus' bars. */
++void pk_wide_gb_split(void (*split)(void (*fn)(void* arg, int from, int to), void* arg, int n));   // pk_wide_split's
++/** The next view's rows also into `to` (565, the view's size) through `row`, where nothing is drawn over them after; whether
++ * the last one's were. `out` is written either way. */
++void pk_wide_gb_direct(uint16_t* to, void (*row)(uint16_t* to, const uint32_t* from, unsigned n));
++int pk_wide_gb_directed(void);
+ int pk_wide_gb_glow(struct mCore* core, const uint32_t* frame, uint32_t* out, struct PkWideView view);
+ int pk_wide_gb_scene(void);
+ int pk_wide_gb_in_battle(void);
+diff --git a/shared/src/commonMain/cpp/pk_wide_gb.c b/shared/src/commonMain/cpp/pk_wide_gb.c
+index afca86d1a..bb3f8f8c3 100644
+--- a/shared/src/commonMain/cpp/pk_wide_gb.c
++++ b/shared/src/commonMain/cpp/pk_wide_gb.c
+@@ -32,6 +32,9 @@
+ #include <stdbool.h>
+ #include <math.h>
+ #include <string.h>
++#ifdef __ARM_NEON
++#include <arm_neon.h>
++#endif
+ 
+ #include <mgba/core/core.h>
+ #include <mgba/internal/gb/gb.h>
+@@ -1169,80 +1172,196 @@ static bool gbDrawWhole;             // draw the world under the frame too (the
+ static uint32_t gbOver[GB_MAX_OBJS * 64];   // gbRaw's pixels (an `over` object's) that go over the game's own picture
+ static int gbNOver;
+ 
++/** Rows 0..n of a view, shared between processor cores where the host lends some (pk_wide_split), else here. */
++typedef void (*GbRowsFn)(void* arg, int from, int to);
++static void (*gbSplit)(GbRowsFn fn, void* arg, int n);
++void pk_wide_gb_split(void (*split)(void (*fn)(void* arg, int from, int to), void* arg, int n)) { gbSplit = split; }
++static void gbRows(GbRowsFn fn, void* arg, int n) {
++    if (gbSplit) gbSplit(fn, arg, n);
++    else fn(arg, 0, n);
++}
++
+ static inline bool gbOnFrame(int x, int y) { return x >= 0 && x < GBW && y >= 0 && y < GBH; }
+ 
++#ifdef __ARM_NEON
++/** A whole tile row: 8 pixels from its two bytes (`flip`: mirrored), in 4 colours, and their colour indices. */
++static inline void gbTileRow8(uint32_t* out, uint8x8_t* idx, unsigned lo, unsigned hi, bool flip, uint8x8x2_t col) {
++    static const uint8_t BITS[2][8] = { { 128, 64, 32, 16, 8, 4, 2, 1 }, { 1, 2, 4, 8, 16, 32, 64, 128 } };
++    const uint8x8_t bits = vld1_u8(BITS[flip]);
++    uint8x8_t i = vorr_u8(vand_u8(vtst_u8(vdup_n_u8((uint8_t) lo), bits), vdup_n_u8(1)),
++                          vand_u8(vtst_u8(vdup_n_u8((uint8_t) hi), bits), vdup_n_u8(2)));
++    *idx = i;
++    // Each index four times, x4 and + 0..3: the bytes of its colour in the table.
++    const uint8x8_t byte = vreinterpret_u8_u32(vdup_n_u32(0x03020100u));
++    i = vshl_n_u8(i, 2);
++    uint8x8x2_t two = vzip_u8(i, i), a = vzip_u8(two.val[0], two.val[0]), b = vzip_u8(two.val[1], two.val[1]);
++    uint8_t* o = (uint8_t*) out;
++    vst1q_u8(o, vcombine_u8(vtbl2_u8(col, vadd_u8(a.val[0], byte)), vtbl2_u8(col, vadd_u8(a.val[1], byte))));
++    vst1q_u8(o + 16, vcombine_u8(vtbl2_u8(col, vadd_u8(b.val[0], byte)), vtbl2_u8(col, vadd_u8(b.val[1], byte))));
++}
++#endif
++
++/** A view being put together (gbComposeRows). */
++struct GbView { const uint32_t* frame; uint32_t* out; struct PkWideView v; uint32_t alpha; int mix; uint16_t* to565; };
++static uint16_t* gbDirectTo;   // pk_wide_gb_direct
++static void (*gbDirectRow)(uint16_t* to, const uint32_t* from, unsigned n);
++static bool gbDirected;
++void pk_wide_gb_direct(uint16_t* to, void (*row)(uint16_t* to, const uint32_t* from, unsigned n)) { gbDirectTo = to; gbDirectRow = row; }
++int pk_wide_gb_directed(void) { return gbDirected; }
++
++/** gbDraw's world alone, rows [from, to): it only reads, so the rows can be shared (gbRows). */
++struct GbWorld {
++    const struct GbSnap* s;
++    int ox, oy, x0, y0, w, stride, fa, fb;
++    uint32_t* dst;
++    uint32_t alpha;
++    const uint8_t *rowWhole, *rowObj;   // drawn under the frame too; an object is on it (its BG indices are wanted)
++    struct GbView* view;   // the view these rows then go into, while they are still in the cache (gbSceneRows)
++};
++static void gbWorldRows(void* arg, int from, int to) {
++    const struct GbWorld* g = arg;
++    const struct GbSnap* s = g->s;
++    const int ox = g->ox, oy = g->oy, x0 = g->x0, y0 = g->y0, w = g->w, stride = g->stride, fa = g->fa, fb = g->fb;
++    uint32_t* dst = g->dst;
++    const uint32_t alpha = g->alpha;
++    // A row of tiles is looked up once (its tile, attributes, colours), then its 8 rows of pixels drawn from it.
++    struct GbTileLook { uint32_t base; uint8_t attr; uint32_t col[4]; };
++    struct GbTileLook look[PK_WIDE_MAX_VIEW_W / 8 + 2];
++    int firstTx = (ox + x0) >> 3, lastTy = 0x7FFFFFFF;
++    int nt = ((ox + x0 + w - 1) >> 3) - firstTx + 1;
++    for (int j = from; j < to; j++) {
++        int wy = oy + y0 + j, ty = wy >> 3, fy = wy & 7;
++        if (ty != lastTy) {
++            lastTy = ty;
++            for (int c = 0; c < nt; c++) {
++                int tx = firstTx + c, t = gbTile(s, tx, ty);
++                uint8_t attr;
++                if (gbGen == 2) {
++                    attr = gbAttrAt(s, tx, ty, t);
++                    if (!gbPolished) t &= 0x7F;
++                    if (gbBgPal7) attr = (uint8_t) (attr | 7);
++                } else {
++                    attr = gbAttrSeen[t] ? gbTileAttr[t] : gbAttrDefault;
++                }
++                struct GbTileLook* L = &look[c];
++                L->base = gbBgTileBase(t, attr);
++                L->attr = attr;
++                int pal = gbCgb ? (attr & 7) * 4 : 0;
++                for (int q = 0; q < 4; q++) L->col[q] = gbOpaque(gbWorldColor(pal + q), alpha);
++            }
++        }
++        int sy = y0 + j;
++        bool skip = sy >= 0 && sy < GBH && !g->rowWhole[j] && !gbDrawWhole;
++        uint32_t* out = dst + j * stride;
++        uint8_t* bgIdx = gbBgIdx + j * w;
++        for (int i = 0; i < w;) {
++            if (skip && i >= fa && i < fb) {
++                i = fb;
++                continue;
++            }
++            int wx = ox + x0 + i, fx = wx & 7;
++            const struct GbTileLook* L = &look[(wx >> 3) - firstTx];
++            uint8_t attr = L->attr;
++            uint32_t base = L->base + (uint32_t) ((attr & 0x40) ? 7 - fy : fy) * 2;
++            unsigned lo = gbVram[base], hi = gbVram[base + 1];
++            uint8_t prio = attr & 0x80;
++            int n = 8 - fx < w - i ? 8 - fx : w - i;
++#ifdef __ARM_NEON
++            if (n == 8) {
++                uint8x8x2_t col = { { vreinterpret_u8_u32(vld1_u32(L->col)), vreinterpret_u8_u32(vld1_u32(L->col + 2)) } };
++                uint8x8_t idx;
++                gbTileRow8(out + i, &idx, lo, hi, (attr & 0x20) != 0, col);
++                if (g->rowObj[j]) vst1_u8(bgIdx + i, vorr_u8(idx, vdup_n_u8(prio)));
++                i += 8;
++                continue;
++            }
++#endif
++            for (int k = 0; k < n; k++, i++) {
++                int bit = (attr & 0x20) ? fx + k : 7 - (fx + k);
++                int idx = (int) ((lo >> bit) & 1) | (int) (((hi >> bit) & 1) << 1);
++                out[i] = L->col[idx];
++                bgIdx[i] = (uint8_t) (idx | prio);
++            }
++        }
++    }
++}
++
++/** The objects over a drawn world's rows [from, to). */
++static void gbObjectRows(int x0, int y0, int w, int from, int to, uint32_t* dst, int stride, uint32_t alpha, bool screen) {
++    // Objects, the first (lowest OAM index) on top as on a Color; one behind the BG (its priority bit, or the BG
++    // tile's) shows only over BG colour 0. LCDC bit 0 off on a Color lets every object over the BG.
++    for (int k = 0; k < gbNObjs; k++) {
++        const struct GbObj* o = &gbObjs[k];
++        if (o->x >= x0 + w || o->x + 8 <= x0 || o->y >= y0 + to || o->y + 8 <= y0 + from) continue;
++        uint32_t tb = (uint32_t) (o->tile & 0xFF) * 16 + ((gbCgb && (o->attr & 8)) ? 0x2000u : 0u);
++        for (int yy = 0; yy < 8; yy++) {
++            int j = o->y + yy - y0;
++            if (j < from || j >= to) continue;
++            // An 8x16 object's halves swap with a vertical flip.
++            int row = (o->attr & 0x40) ? 7 - yy : yy;
++            uint32_t tbase = tb;
++            if ((gbLcdc & 0x04) && (o->attr & 0x40)) tbase ^= 16;
++            for (int xx = 0; xx < 8; xx++) {
++                int i = o->x + xx - x0;
++                if (i < 0 || i >= w || gbObjMask[j * w + i]) continue;
++                int idx = gbTilePixel(tbase, (o->attr & 0x20) ? 7 - xx : xx, row);
++                if (gbObjectRomTiles[k]) {
++                  int x = (o->attr & 0x20) ? 7 - xx : xx;
++                  const uint8_t *tile = gbObjectRomTiles[k] + row * 2;
++                  idx = ((tile[0] >> (7 - x)) & 1) | (((tile[1] >> (7 - x)) & 1) << 1);
++                }
++                if (!idx) continue;
++                gbObjMask[j * w + i] = 1;
++                uint8_t bg = gbBgIdx[j * w + i];
++                bool behind = (o->attr & 0x80) || (gbCgb && (bg & 0x80));
++                if (behind && (bg & 3) && (!gbCgb || (gbLcdc & 0x01))) continue;
++                dst[j * stride + i] = gbObjColor((uint8_t) o->attr, idx, alpha);
++                if (o->over && !screen && gbOnFrame(x0 + i, y0 + j)) gbOver[gbNOver++] = (uint32_t) (j * stride + i);
++            }
++        }
++    }
++}
++
++static void gbComposeRows(void* arg, int from, int to);
++static void gbSceneRows(void* arg, int from, int to) {
++    struct GbWorld* g = arg;
++    gbWorldRows(g, from, to);
++    gbObjectRows(g->x0, g->y0, g->w, from, to, g->dst, g->stride, g->alpha, false);
++    gbComposeRows(g->view, from, to);
++    if (g->view->to565)
++        for (int j = from; j < to; j++) gbDirectRow(g->view->to565 + j * g->w, g->view->out + j * g->w, (unsigned) g->w);
++}
++
+ /** The world from screen pixel (x0, y0) for w x h into dst (stride `stride`), then the objects over it. With
+  * `screen` (the middle, for the headless check), the screen's own font tiles go over the world, as the PPU draws them:
+- * a text box, the START menu. */
+-static void gbDraw(const struct GbSnap* s, int ox, int oy, int x0, int y0, int w, int h, uint32_t* dst, int stride,
+-                   uint32_t alpha, bool screen) {
++ * a text box, the START menu. With `view`, the rows go into it too; false if they couldn't (Gen 1's people over the
++ * frame come after all of it). */
++static bool gbDraw(const struct GbSnap* s, int ox, int oy, int x0, int y0, int w, int h, uint32_t* dst, int stride,
++                   uint32_t alpha, bool screen, struct GbView* view) {
+     // The world alone (every frame, the whole view: the 3DS draws ~96,000 pixels of it): a tile row's 8 pixels decoded at
+     // once from its two VRAM bytes and its palette's 4 colours, the same pixels the per-pixel loop below draws.
+     if (!screen) {
+         // Under the game's own picture nothing of this is shown (the view takes the frame's pixels there), but for Gen 1's
+         // people a step past the edge, drawn over the picture (`over`): their rows are drawn whole, for what's under them.
+-        static uint8_t rowWhole[PK_WIDE_MAX_VIEW_H];
++        // The BG indices and the objects' mask are only for the rows an object is on.
++        static uint8_t rowWhole[PK_WIDE_MAX_VIEW_H], rowObj[PK_WIDE_MAX_VIEW_H];
+         memset(rowWhole, 0, (size_t) h);
+-        for (int k = 0; k < gbNObjs; k++) {
+-            if (!gbObjs[k].over) continue;
++        memset(rowObj, 0, (size_t) h);
++        for (int k = 0; k < gbNObjs; k++)
+             for (int yy = 0; yy < 8; yy++) {
+                 int j = gbObjs[k].y + yy - y0;
+-                if (j >= 0 && j < h) rowWhole[j] = 1;
++                if (j < 0 || j >= h) continue;
++                if (!rowObj[j]) memset(gbObjMask + j * w, 0, (size_t) w);
++                rowObj[j] = 1;
++                if (gbObjs[k].over) rowWhole[j] = 1;
+             }
+-        }
+         int fa = gbClamp(-x0, 0, w), fb = gbClamp(GBW - x0, fa, w);   // the frame's columns in the view
+-        // A row of tiles is looked up once (its tile, attributes, colours), then its 8 rows of pixels drawn from it.
+-        struct GbTileLook { uint32_t base; uint8_t attr; uint32_t col[4]; };
+-        static struct GbTileLook look[PK_WIDE_MAX_VIEW_W / 8 + 2];
+-        int firstTx = (ox + x0) >> 3, lastTy = 0x7FFFFFFF;
+-        int nt = ((ox + x0 + w - 1) >> 3) - firstTx + 1;
+-        for (int j = 0; j < h; j++) {
+-            int wy = oy + y0 + j, ty = wy >> 3, fy = wy & 7;
+-            if (ty != lastTy) {
+-                lastTy = ty;
+-                for (int c = 0; c < nt; c++) {
+-                    int tx = firstTx + c, t = gbTile(s, tx, ty);
+-                    uint8_t attr;
+-                    if (gbGen == 2) {
+-                        attr = gbAttrAt(s, tx, ty, t);
+-                        if (!gbPolished) t &= 0x7F;
+-                        if (gbBgPal7) attr = (uint8_t) (attr | 7);
+-                    } else {
+-                        attr = gbAttrSeen[t] ? gbTileAttr[t] : gbAttrDefault;
+-                    }
+-                    struct GbTileLook* L = &look[c];
+-                    L->base = gbBgTileBase(t, attr);
+-                    L->attr = attr;
+-                    int pal = gbCgb ? (attr & 7) * 4 : 0;
+-                    for (int q = 0; q < 4; q++) L->col[q] = gbOpaque(gbWorldColor(pal + q), alpha);
+-                }
+-            }
+-            int sy = y0 + j;
+-            bool skip = sy >= 0 && sy < GBH && !rowWhole[j] && !gbDrawWhole;
+-            uint32_t* out = dst + j * stride;
+-            uint8_t* bgIdx = gbBgIdx + j * w;
+-            for (int i = 0; i < w;) {
+-                if (skip && i >= fa && i < fb) {
+-                    i = fb;
+-                    continue;
+-                }
+-                int wx = ox + x0 + i, fx = wx & 7;
+-                const struct GbTileLook* L = &look[(wx >> 3) - firstTx];
+-                uint8_t attr = L->attr;
+-                uint32_t base = L->base + (uint32_t) ((attr & 0x40) ? 7 - fy : fy) * 2;
+-                unsigned lo = gbVram[base], hi = gbVram[base + 1];
+-                uint8_t prio = attr & 0x80;
+-                int n = 8 - fx < w - i ? 8 - fx : w - i;
+-                for (int k = 0; k < n; k++, i++) {
+-                    int bit = (attr & 0x20) ? fx + k : 7 - (fx + k);
+-                    int idx = (int) ((lo >> bit) & 1) | (int) (((hi >> bit) & 1) << 1);
+-                    out[i] = L->col[idx];
+-                    bgIdx[i] = (uint8_t) (idx | prio);
+-                }
+-            }
+-        }
++        struct GbWorld g = { s, ox, oy, x0, y0, w, stride, fa, fb, dst, alpha, rowWhole, rowObj, view };
++        for (int k = 0; k < gbNObjs && g.view; k++)
++            if (gbObjs[k].over) g.view = NULL;
++        gbRows(g.view ? gbSceneRows : gbWorldRows, &g, h);
++        if (g.view) return true;
+     }
+-    if (!screen) memset(gbObjMask, 0, (size_t) w * (size_t) h);
+     for (int j = 0; screen && j < h; j++) {
+         int wy = oy + y0 + j, ty = wy >> 3, fy = wy & 7;
+         int lastTx = 0x7FFFFFFF, t = 0;
+@@ -1287,38 +1406,8 @@ static void gbDraw(const struct GbSnap* s, int ox, int oy, int x0, int y0, int w
+             gbObjMask[j * w + i] = 0;
+         }
+     }
+-    // Objects, the first (lowest OAM index) on top as on a Color; one behind the BG (its priority bit, or the BG
+-    // tile's) shows only over BG colour 0. LCDC bit 0 off on a Color lets every object over the BG.
+-    for (int k = 0; k < gbNObjs; k++) {
+-        const struct GbObj* o = &gbObjs[k];
+-        if (o->x >= x0 + w || o->x + 8 <= x0 || o->y >= y0 + h || o->y + 8 <= y0) continue;
+-        uint32_t tb = (uint32_t) (o->tile & 0xFF) * 16 + ((gbCgb && (o->attr & 8)) ? 0x2000u : 0u);
+-        for (int yy = 0; yy < 8; yy++) {
+-            int j = o->y + yy - y0;
+-            if (j < 0 || j >= h) continue;
+-            // An 8x16 object's halves swap with a vertical flip.
+-            int row = (o->attr & 0x40) ? 7 - yy : yy;
+-            uint32_t tbase = tb;
+-            if ((gbLcdc & 0x04) && (o->attr & 0x40)) tbase ^= 16;
+-            for (int xx = 0; xx < 8; xx++) {
+-                int i = o->x + xx - x0;
+-                if (i < 0 || i >= w || gbObjMask[j * w + i]) continue;
+-                int idx = gbTilePixel(tbase, (o->attr & 0x20) ? 7 - xx : xx, row);
+-                if (gbObjectRomTiles[k]) {
+-                  int x = (o->attr & 0x20) ? 7 - xx : xx;
+-                  const uint8_t *tile = gbObjectRomTiles[k] + row * 2;
+-                  idx = ((tile[0] >> (7 - x)) & 1) | (((tile[1] >> (7 - x)) & 1) << 1);
+-                }
+-                if (!idx) continue;
+-                gbObjMask[j * w + i] = 1;
+-                uint8_t bg = gbBgIdx[j * w + i];
+-                bool behind = (o->attr & 0x80) || (gbCgb && (bg & 0x80));
+-                if (behind && (bg & 3) && (!gbCgb || (gbLcdc & 0x01))) continue;
+-                dst[j * stride + i] = gbObjColor((uint8_t) o->attr, idx, alpha);
+-                if (o->over && !screen && gbOnFrame(x0 + i, y0 + j)) gbOver[gbNOver++] = (uint32_t) (j * stride + i);
+-            }
+-        }
+-    }
++    gbObjectRows(x0, y0, w, 0, h, dst, stride, alpha, screen);
++    return false;
+ }
+ 
+ // --- off the field: a bar in the screen's own background ------------------------------------------------------
+@@ -1426,31 +1515,74 @@ static void gbAmbientPrepare(const uint32_t* frame) {
+     gbEdgeAccOk = true;
+ }
+ 
+-/** The glow at screen pixel (X, Y), off the frame; `reach` is how far the window goes past each edge (left, right, top,
+- * bottom), where it is dimmest. */
+-static uint32_t gbGlowAt(const uint32_t* frame, int X, int Y, const int reach[4], uint32_t alpha) {
+-    int ox = X < 0 ? -X : X >= GBW ? X - GBW + 1 : 0;
+-    int oy = Y < 0 ? -Y : Y >= GBH ? Y - GBH + 1 : 0;
+-    bool across = ox >= oy;   // from the left / right edge, else the top / bottom one
+-    int side = across ? X >= GBW : Y >= GBH;
+-    int d = across ? ox : oy, len = across ? GBH : GBW;
+-    int at = across ? gbClamp(Y, 0, GBH - 1) : gbClamp(X, 0, GBW - 1);
+-    int32_t (*pre)[3] = across ? gbPreH[side] : gbPreV[side];
+-    uint32_t exact = across ? frame[at * GBW + (side ? GBW - 1 : 0)] : frame[(side ? GBH - 1 : 0) * GBW + at];
+-    int far = reach[across ? side : 2 + side];
+-    int r = 2 + d * 3 / 4;                                            // the glow spreads as it goes out
+-    int bright = 256 - 136 * (d - 1) / (far > 1 ? far - 1 : 1);       // 1.0 at the game's edge -> ~0.47 at the window's
+-    if (bright < 120) bright = 120;
+-    int seam = d >= 4 ? 256 : d * 64;                                 // the first pixels lean on the edge itself
+-    int lo = at - r < 0 ? 0 : at - r, hi = at + r >= len ? len - 1 : at + r;
++/* The glow past the frame: each pixel from its nearest edge, at distance d from it and `at` along it. What d alone decides
++ * is worked out once a view (gbGlowBegin), and so are the corners: past an edge's end the whole line at a distance is one
++ * colour. A slow ARM has no divide instruction and this fills most of a big view, so the blur divides by multiplying. */
++struct GbGlowStep { int16_t r, bright, seam; };
++static struct GbGlowStep gbGlowStep[4][PK_WIDE_MAX_VIEW_W + 1];        // left, right, top, bottom; by distance
++static uint32_t gbGlowCorner[4][2][PK_WIDE_MAX_VIEW_W + 1];            // past each edge's two ends
++static uint32_t gbGlowInv[(GBW > GBH ? GBW : GBH) + 1];                // 2^24 / n, rounded up: exact for these sums
++
++/** The glow `d` pixels past edge `e`, at `at` along it. */
++static inline uint32_t gbGlowPixel(const uint32_t* frame, int e, int at, int d) {
++    const struct GbGlowStep* st = &gbGlowStep[e][d];
++    const int side = e & 1, len = e < 2 ? GBH : GBW;
++    int32_t (*pre)[3] = e < 2 ? gbPreH[side] : gbPreV[side];
++    int lo = at - st->r < 0 ? 0 : at - st->r, hi = at + st->r >= len ? len - 1 : at + st->r;
++    const uint32_t inv = gbGlowInv[hi - lo + 1];
+     uint32_t v = 0;
++    if (st->seam == 256) {
++        for (int c = 0; c < 3; c++) {
++            uint32_t blur = ((uint32_t) (pre[hi + 1][c] - pre[lo][c]) >> 4) * inv >> 24;
++            v |= (blur * (uint32_t) st->bright >> 8) << (8 * c);
++        }
++        return v;
++    }
++    uint32_t exact = e < 2 ? frame[at * GBW + (side ? GBW - 1 : 0)] : frame[(side ? GBH - 1 : 0) * GBW + at];
+     for (int c = 0; c < 3; c++) {
+-        int32_t blur = (pre[hi + 1][c] - pre[lo][c]) / (hi - lo + 1) / 16;
+-        int32_t e = (exact >> (8 * c)) & 0xFF;
+-        int32_t mixd = (e * (256 - seam) + blur * seam) >> 8;
+-        v |= (uint32_t) ((mixd * bright) >> 8) << (8 * c);
++        int32_t blur = (int32_t) (((uint32_t) (pre[hi + 1][c] - pre[lo][c]) >> 4) * inv >> 24);
++        int32_t edge = (exact >> (8 * c)) & 0xFF;
++        int32_t mixd = (edge * (256 - st->seam) + blur * st->seam) >> 8;
++        v |= (uint32_t) ((mixd * st->bright) >> 8) << (8 * c);
++    }
++    return v;
++}
++
++static void gbGlowBegin(const uint32_t* frame, struct PkWideView v) {
++    if (!gbGlowInv[1])
++        for (int n = 1; n < (int) (sizeof(gbGlowInv) / sizeof(gbGlowInv[0])); n++) gbGlowInv[n] = ((1u << 24) + (uint32_t) n - 1) / (uint32_t) n;
++    // How far the window goes past each edge, where the glow is dimmest.
++    const int reach[4] = { -v.x, v.x + v.w - GBW, -v.y, v.y + v.h - GBH };
++    for (int e = 0; e < 4; e++) {
++        int far = reach[e];
++        for (int d = 1; d <= far && d <= PK_WIDE_MAX_VIEW_W; d++) {
++            struct GbGlowStep* st = &gbGlowStep[e][d];
++            int r = 2 + d * 3 / 4;                                            // the glow spreads as it goes out
++            int bright = 256 - 136 * (d - 1) / (far > 1 ? far - 1 : 1);       // 1.0 at the game's edge -> ~0.47 at the window's
++            st->r = (int16_t) r;
++            st->bright = (int16_t) (bright < 120 ? 120 : bright);
++            st->seam = (int16_t) (d >= 4 ? 256 : d * 64);                     // the first pixels lean on the edge itself
++            gbGlowCorner[e][0][d] = gbGlowPixel(frame, e, 0, d);
++            gbGlowCorner[e][1][d] = gbGlowPixel(frame, e, (e < 2 ? GBH : GBW) - 1, d);
++        }
++    }
++}
++
++/** One row of the view past the frame; on the frame's own rows its columns are left alone. */
++static void gbGlowRow(const uint32_t* frame, struct PkWideView v, int Y, uint32_t alpha, uint32_t* row) {
++    const int right = v.x + v.w;
++    if (Y >= 0 && Y < GBH) {
++        for (int X = v.x; X < 0 && X < right; X++) row[X - v.x] = gbGlowPixel(frame, 0, Y, -X) | alpha;
++        for (int X = v.x > GBW ? v.x : GBW; X < right; X++) row[X - v.x] = gbGlowPixel(frame, 1, Y, X - GBW + 1) | alpha;
++        return;
++    }
++    // Above / below: the left and right edges' corners where those are at least as far, this edge's between them.
++    const int below = Y >= GBH, d = below ? Y - GBH + 1 : -Y, e = 2 + below;
++    for (int X = v.x; X < right; X++) {
++        int ox = X < 0 ? -X : X >= GBW ? X - GBW + 1 : 0;
++        row[X - v.x] = (ox >= d ? gbGlowCorner[X >= GBW][below][ox]
++                        : ox ? gbGlowCorner[e][X >= GBW][d] : gbGlowPixel(frame, e, X, d)) | alpha;
+     }
+-    return v | alpha;
+ }
+ 
+ static inline uint32_t gbLerp(uint32_t a, uint32_t b, int t) {
+@@ -3066,20 +3198,62 @@ static int gbDex1Layout(const uint32_t* frame, uint32_t* out, struct PkWideView
+     return 1;
+ }
+ 
++/** The view's rows [from, to): the frame, and past it the rebuilt scene (gbRaw) at `mix` over the glow or the bars. */
++static void gbComposeRows(void* arg, int from, int to) {
++    const struct GbView* g = arg;
++    const uint32_t* frame = g->frame;
++    uint32_t* out = g->out;
++    const struct PkWideView v = g->v;
++    const uint32_t alpha = g->alpha;
++    const int mix = g->mix;
++    for (int j = from; j < to; j++) {
++        int Y = v.y + j;
++        uint32_t* row = out + j * v.w;
++        uint32_t fill = gbFillRow[gbClamp(Y, 0, GBH - 1)] | alpha;   // above / below the frame: its top / bottom band
++        int ry = Y - gbRawView.y;
++        bool rawRow = ry >= 0 && ry < gbRawView.h;
++        // The scene as it is (the field, fully in): whole runs from gbRaw, the frame's rows over the middle.
++        bool whole = mix >= 256 && rawRow && gbRawView.x == v.x && gbRawView.w == v.w;
++        if (whole) {
++            const uint32_t* raw = gbRaw + ry * gbRawView.w;
++            if (Y >= 0 && Y < GBH) {
++                int a = -v.x > 0 ? -v.x : 0, b = GBW - v.x < v.w ? GBW - v.x : v.w;   // the frame's columns in the row
++                if (a > v.w) a = v.w;
++                if (b < a) b = a;
++                memcpy(row, raw, (size_t) a * sizeof(uint32_t));
++                memcpy(row + a, frame + Y * GBW + v.x + a, (size_t) (b - a) * sizeof(uint32_t));
++                memcpy(row + b, raw + b, (size_t) (v.w - b) * sizeof(uint32_t));
++            } else {
++                memcpy(row, raw, (size_t) v.w * sizeof(uint32_t));
++            }
++            continue;
++        }
++        if (PK_WIDE_GB_GLOW) gbGlowRow(frame, v, Y, alpha, row);
++        else for (int i = 0; i < v.w; i++) row[i] = fill;
++        if (mix > 0 && rawRow) {
++            int a = gbClamp(gbRawView.x - v.x, 0, v.w), b = gbClamp(gbRawView.x + gbRawView.w - v.x, a, v.w);
++            const uint32_t* raw = gbRaw + ry * gbRawView.w + (v.x - gbRawView.x);
++            for (int i = a; i < b; i++)
++                if (!gbOnFrame(v.x + i, Y)) row[i] = gbLerp(row[i], raw[i], mix);
++        }
++        if (Y >= 0 && Y < GBH) {
++            int a = gbClamp(-v.x, 0, v.w), b = gbClamp(GBW - v.x, a, v.w);
++            memcpy(row + a, frame + Y * GBW + v.x + a, (size_t) (b - a) * sizeof(uint32_t));
++        }
++    }
++}
++
+ /** A frame shown without its window (fast-forward): the frame over the ambient glow, no map read.
+  * The RAM history is the caller's (pk_wide_skip). */
+ int pk_wide_gb_glow(struct mCore* core, const uint32_t* frame, uint32_t* out, struct PkWideView v) {
++    gbDirected = false;
+     if (!core || core->platform(core) != mPLATFORM_GB || !gbCfg || !out) return 0;
+     uint32_t alpha = frame[0] & 0xFF000000u;
+     if (PK_WIDE_GB_GLOW) gbAmbientPrepare(frame);
+     else gbBackgroundRows(frame);
+-    int reach[4] = { -v.x, v.x + v.w - GBW, -v.y, v.y + v.h - GBH };
+-    for (int j = 0; j < v.h; j++)
+-        for (int i = 0; i < v.w; i++) {
+-            int X = v.x + i, Y = v.y + j;
+-            out[j * v.w + i] = gbOnFrame(X, Y) ? frame[Y * GBW + X]
+-                : PK_WIDE_GB_GLOW ? gbGlowAt(frame, X, Y, reach, alpha) : gbFillRow[gbClamp(Y, 0, GBH - 1)] | alpha;
+-        }
++    struct GbView g = { frame, out, v, alpha, 0, NULL };
++    if (PK_WIDE_GB_GLOW) gbGlowBegin(frame, v);
++    gbRows(gbComposeRows, &g, v.h);
+     if (!PK_WIDE_GB_GLOW && gbPrev >= 0) {
+         gbB = (struct GB*) core->board;
+         gbR = (struct GBVideoSoftwareRenderer*) gbB->video.renderer;
+@@ -3103,45 +3277,9 @@ int pk_wide_gb_glow(struct mCore* core, const uint32_t* frame, uint32_t* out, st
+ 
+ /** The view from the frame, the rebuilt scene (gbRaw, at gbMix) and the bars, then the objects that go over the frame. */
+ static void gbCompose(const uint32_t* frame, uint32_t* out, struct PkWideView v, uint32_t alpha, bool over) {
+-    int reach[4] = { -v.x, v.x + v.w - GBW, -v.y, v.y + v.h - GBH };
+-
+-    for (int j = 0; j < v.h; j++) {
+-        int Y = v.y + j;
+-        uint32_t* row = out + j * v.w;
+-        uint32_t fill = gbFillRow[gbClamp(Y, 0, GBH - 1)] | alpha;   // above / below the frame: its top / bottom band
+-        int ry = Y - gbRawView.y;
+-        bool rawRow = ry >= 0 && ry < gbRawView.h;
+-        // The scene as it is (the field, fully in): whole runs from gbRaw, the frame's rows over the middle.
+-        bool whole = gbMix >= 256 && rawRow && gbRawView.x == v.x && gbRawView.w == v.w;
+-        if (whole) {
+-            const uint32_t* raw = gbRaw + ry * gbRawView.w;
+-            if (Y >= 0 && Y < GBH) {
+-                int a = -v.x > 0 ? -v.x : 0, b = GBW - v.x < v.w ? GBW - v.x : v.w;   // the frame's columns in the row
+-                if (a > v.w) a = v.w;
+-                if (b < a) b = a;
+-                memcpy(row, raw, (size_t) a * sizeof(uint32_t));
+-                memcpy(row + a, frame + Y * GBW + v.x + a, (size_t) (b - a) * sizeof(uint32_t));
+-                memcpy(row + b, raw + b, (size_t) (v.w - b) * sizeof(uint32_t));
+-            } else {
+-                memcpy(row, raw, (size_t) v.w * sizeof(uint32_t));
+-            }
+-            continue;
+-        }
+-        for (int i = 0; i < v.w; i++) {
+-            int X = v.x + i;
+-            if (gbOnFrame(X, Y)) {
+-                int n = (GBW - X) < (v.w - i) ? GBW - X : v.w - i;
+-                memcpy(row + i, frame + Y * GBW + X, (size_t) n * sizeof(uint32_t));
+-                i += n - 1;
+-                continue;
+-            }
+-            int rx = X - gbRawView.x, m = gbMix;
+-            uint32_t scene = 0;
+-            if (rawRow && rx >= 0 && rx < gbRawView.w) scene = gbRaw[ry * gbRawView.w + rx];
+-            else m = 0;
+-            row[i] = m >= 256 ? scene : gbLerp(PK_WIDE_GB_GLOW ? gbGlowAt(frame, X, Y, reach, alpha) : fill, scene, m);
+-        }
+-    }
++    struct GbView g = { frame, out, v, alpha, gbMix, NULL };
++    if (PK_WIDE_GB_GLOW && gbMix < 256) gbGlowBegin(frame, v);
++    gbRows(gbComposeRows, &g, v.h);
+     if (over) for (int k = 0; k < gbNOver; k++) out[gbOver[k]] = gbRaw[gbOver[k]];
+ }
+ 
+@@ -3876,6 +4014,7 @@ static void gbTransitionOverlay(const uint32_t* frame, uint32_t* out, struct PkW
+ }
+ 
+ int pk_wide_gb_view(struct mCore* core, const uint32_t* frame, uint32_t* out, struct PkWideView v, uint32_t* centre) {
++    gbDirected = false;
+     if (!core || core->platform(core) != mPLATFORM_GB || !gbCfg) {
+         if (out) {
+             uint32_t alpha = frame[0] & 0xFF000000u;
+@@ -4079,6 +4218,7 @@ int pk_wide_gb_view(struct mCore* core, const uint32_t* frame, uint32_t* out, st
+                 : match->text ? PK_WIDE_SCENE_TEXT : PK_WIDE_SCENE_FIELD;
+     gbLastClose = gbLastScene != PK_WIDE_SCENE_FIELD;
+ 
++    bool composed = false;   // the view is already put together (gbDraw)
+     if (valid) {
+         const struct GbSnap* s = match;
+         if (s != &gbGood) {
+@@ -4112,13 +4252,19 @@ int pk_wide_gb_view(struct mCore* core, const uint32_t* frame, uint32_t* out, st
+         gbPrevStartDesc = gbStartDesc;
+         if (gbTrKind == GB_TR_WAVE) gbDrawWhole = true;   // the wave's lines show the field past the screen's edges too
+         gbBgPal7 = gbTrTrainer;
+-        gbDraw(s, ox, oy, v.x, v.y, v.w, v.h, gbRaw, v.w, alpha, false);
+-        gbDrawWhole = false;
++        // Fully in already, and it stays so: drawn and put in the view in one go.
++        // ... and in the host's 565 picture, if nothing below draws on it: no box moved or cleared, no transition.
++        const bool plain = PK_WIDE_GB_GLOW && !gbDrawWhole && !gbEraseRows && gbTrKind == GB_TR_NONE;
++        struct GbView whole = { frame, out, v, alpha, 256, plain ? gbDirectTo : NULL };
++        const bool one = gbMix >= 256 && !gbTrBlackout;
+         gbRawView = v;
++        composed = gbDraw(s, ox, oy, v.x, v.y, v.w, v.h, gbRaw, v.w, alpha, false, one ? &whole : NULL);
++        gbDirected = composed && whole.to565;
++        gbDrawWhole = false;
+         if (centre) {
+             int n = gbNObjs;
+             gbObjsFromOam();   // the middle as the hardware draws it: OAM's objects alone
+-            gbDraw(s, ox, oy, 0, 0, GBW, GBH, centre, GBW, alpha, true);
++            gbDraw(s, ox, oy, 0, 0, GBW, GBH, centre, GBW, alpha, true, NULL);
+             gbNObjs = n;
+         }
+         gbBgPal7 = false;
+@@ -4141,7 +4287,7 @@ int pk_wide_gb_view(struct mCore* core, const uint32_t* frame, uint32_t* out, st
+         if (!valid || !gbFillSet) gbBackgroundRows(frame);   // fading in again from a menu: from its bars
+     } else if (gbMix < 256) gbAmbientPrepare(frame);
+     else gbEdgeAccOk = false;   // the glow starts from the edges as they are when it is next needed
+-    gbCompose(frame, out, v, alpha, valid && gbLastScene == PK_WIDE_SCENE_FIELD);
++    if (!composed) gbCompose(frame, out, v, alpha, valid && gbLastScene == PK_WIDE_SCENE_FIELD);
+     if (valid) gbFieldMenuLayout(frame, out, v);
+     if (valid && gbEraseRows) gbEraseClosedStart(out, v);
+     if (!valid && gbMtFound()) {
