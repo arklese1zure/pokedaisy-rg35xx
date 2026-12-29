@@ -64,10 +64,12 @@ better tested than the default, armGBA.
 You can change these in MiaUI's in-game menu.
 
 ## Building
-You need Linux, Git and rootless Podman. The container uses the public Batocera RG35XX SDK, as MiaUI's own ports do.
+You need Linux, Git and Podman or Docker. Only rootless Podman has been tested. The container uses the public Batocera RG35XX SDK, as MiaUI's own ports do.
 
     podman build -t miaui-toolchain .
     ./build.sh
+
+With Docker, use `docker build` in the first command. The script uses Podman if it's installed, and Docker otherwise.
 
 The script downloads PokeDaisy at commit `4505a8ff` (1.7.3-beta.1) into `source`, applies the patch in `patches`, and leaves
 the finished paks in `build/paks`.

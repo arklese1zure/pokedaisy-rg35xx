@@ -3,7 +3,10 @@
 # MiaUI on the RG35XX. The finished paks are left in build/paks. The compiler runs in a container without network.
 #   podman build -t miaui-toolchain .    (once)
 #   ./build.sh
+# Uses Podman, or Docker where there is no Podman. ENGINE=docker ./build.sh picks one.
 set -eu
+ENGINE=${ENGINE:-$(command -v podman || command -v docker || true)}
+[ -n "$ENGINE" ] || { echo "Podman or Docker is needed"; exit 1; }
 COMMIT=4505a8ffea545796dad91b202c0d9b875a14a1a7
 URL=https://gitlab.com/pokedaisy/pokedaisy.git
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -21,10 +24,11 @@ if [ ! -f "$SRC/.port-ready" ]; then
 fi
 [ "$(cksum < "$PATCH")" = "$(cat "$SRC/.port-ready")" ] || { echo "The patch has changed: delete $SRC and run this again"; exit 1; }
 
-podman run --rm --network=none -v "$ROOT":/port miaui-toolchain /bin/bash -c '
+"$ENGINE" run --rm --network=none -v "$ROOT":/port miaui-toolchain /bin/bash -c '
     set -e
     S=/opt/rg35xx/arm-buildroot-linux-gnueabihf/sysroot; CC=arm-buildroot-linux-gnueabihf-gcc
     B=/port/build; J=$(( ($(nproc) + 1) / 2 )); mkdir -p $B
+    trap "chown -R --reference=/port $B" EXIT # Docker would leave them to root
     F="-O3 -mcpu=cortex-a9 -mfpu=neon-fp16 -mfloat-abi=hard"
     build() { # source folder, name
         cmake -S /port/source/$1 -B $B/$2 -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=armv7l -DCMAKE_BUILD_TYPE=Release \
